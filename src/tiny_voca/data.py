@@ -11,6 +11,7 @@ from pathlib import Path
 import torch
 from torch.nn.utils.rnn import pad_sequence
 
+from .compact import load_features, batch_mel
 from .text import PHONE_IDS, SYMBOL_TO_ID, VOWELS, frontend_fingerprint
 
 VOWEL_IDS = frozenset(SYMBOL_TO_ID[v] for v in VOWELS)
@@ -104,11 +105,11 @@ class AnnotatedDataset:
         path = (self.root / row["path"]).resolve()
         if not path.is_relative_to(self.root.resolve()):
             raise ValueError("feature file escapes the acoustic root")
-        stored = torch.load(path, map_location="cpu", weights_only=True)
+        stored = load_features(path, row, c)
         t = row["frames"]
-        if stored["mel"].shape != (t, c.n_mels) or stored["prosody"].shape != (t, 3) or stored["wave"].shape != (t * c.hop,):
+        if ("mel" in stored and stored["mel"].shape != (t, c.n_mels)) or stored["prosody"].shape != (t, 3) or stored["wave"].shape != (t * c.hop,):
             raise ValueError(f"feature dimensions differ from the manifest: {path.name}")
-        if any(not torch.isfinite(stored[k]).all() for k in ("mel", "prosody", "wave")):
+        if any(not torch.isfinite(stored[k]).all() for k in stored if k in ("mel", "prosody", "wave")):
             raise ValueError("non-finite features")
         pitch, trusted = continuous_pitch(stored["prosody"][:, 0], stored["prosody"][:, 1])
         voiced = stored["prosody"][:, 1]
@@ -122,7 +123,7 @@ class AnnotatedDataset:
         item = {
             "tokens": torch.tensor(row["tokens"], dtype=torch.long), "stress": torch.tensor(row["stress"], dtype=torch.long),
             "durations": torch.tensor(row["durations"], dtype=torch.long), "speaker": c.speakers.index(row["speaker"]),
-            "wave": stored["wave"], "mel": stored["mel"],
+            "wave": stored["wave"], **({"mel": stored["mel"]} if "mel" in stored else {"mel_config": c}),
             # Continuous log pitch, voiced flag, normalized log energy.
             "prosody": torch.stack((pitch, voiced, (stored["prosody"][:, 2] - c.energy_mean) / c.energy_scale), dim=-1),
             "pitch_trusted": trusted,
@@ -134,9 +135,16 @@ class AnnotatedDataset:
 
 def collate(items, device="cpu"):
     batch = {key: pad_sequence([x[key] for x in items], batch_first=True).to(device)
-             for key in ("tokens", "stress", "durations", "mel", "prosody", "pitch_trusted", "wave")}
+             for key in ("tokens", "stress", "durations", "prosody", "pitch_trusted", "wave")}
     batch["token_lengths"] = torch.tensor([x["tokens"].numel() for x in items], device=device)
-    batch["frame_lengths"] = torch.tensor([x["mel"].shape[0] for x in items], device=device)
+    batch["frame_lengths"] = torch.tensor([x["prosody"].shape[0] for x in items], device=device)
+    if all("mel" in x for x in items):
+        batch["mel"] = pad_sequence([x["mel"] for x in items], batch_first=True).to(device)
+    else:
+        config = next(x["mel_config"] for x in items if "mel_config" in x)
+        mel = batch_mel(batch["wave"], config)
+        valid = torch.arange(mel.shape[1], device=device) < batch["frame_lengths"][:, None]
+        batch["mel"] = mel.masked_fill(~valid[:, :, None], 0)
     batch["speakers"] = torch.tensor([x["speaker"] for x in items], device=device)
     return batch
 

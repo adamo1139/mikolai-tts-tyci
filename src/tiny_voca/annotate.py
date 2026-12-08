@@ -26,6 +26,7 @@ import time
 import numpy as np
 import torch
 
+from .compact import load_features, load_prosody, batch_mel
 from .align import ALIGNER_MODEL, AlignmentSettings, PhoneRecognizer, align_utterance
 from .config import ANNOTATION_VERSION, Config
 from .journal import append, atomic_json, file_hash, recover
@@ -208,10 +209,10 @@ def main():
         log(f"aligning {split}: {len(pending)} pending, {len(done)} done")
         with journal.open("a", encoding="utf-8") as stream:
             for count, row in enumerate(pending, 1):
-                item = torch.load(args.features / row["path"], map_location="cpu", weights_only=True)
+                item = load_features(args.features / row["path"], row, config)
                 voicing[row["id"]] = item["prosody"][:, 1].numpy() > 0.5
                 try:
-                    if item["mel"].shape[0] != row["frames"]:
+                    if item["prosody"].shape[0] != row["frames"]:
                         raise ValueError("frame count differs from the manifest")
                     durations, qc = align_utterance(recognizer, phonemes[row["text_hash"]], item["wave"].numpy(),
                                                     item["prosody"][:, 1].numpy(), config, settings)
@@ -240,7 +241,9 @@ def main():
             for split in args.splits:
                 for row in rows[split]:
                     if raw[split][row["id"]]["ok"]:
-                        item = torch.load(args.features / row["path"], map_location="cpu", weights_only=True)
+                        item = load_features(args.features / row["path"], row, config)
+                        if "mel" not in item:
+                            item["mel"] = batch_mel(item["wave"][None].to(args.device), config)[0].cpu()
                         items.append({"symbols": phonemes[row["text_hash"]].symbols, "durations": raw[split][row["id"]]["durations"],
                                       "mel": item["mel"], "speaker": config.speakers.index(row["speaker"]), "group": row["text_hash"]})
                         owners.append((split, row["id"]))
@@ -269,7 +272,7 @@ def main():
                 if row["id"] not in stage[split]:
                     continue
                 if row["id"] not in voicing:
-                    voicing[row["id"]] = torch.load(args.features / row["path"], map_location="cpu", weights_only=True)["prosody"][:, 1].numpy() > 0.5
+                    voicing[row["id"]] = load_prosody(args.features / row["path"])[:, 1].numpy() > 0.5
                 found = boundary_offsets(phonemes[row["text_hash"]].symbols, stage[split][row["id"]], voicing[row["id"]])
                 for kind, values in found.items():
                     collected[row["speaker"]][kind].extend(values)
@@ -295,6 +298,8 @@ def main():
                      "stress": list(result.stress), "durations": durations, "unknown": list(result.unknown), "qc": record["qc"],
                      "provenance": {**row.get("provenance", {}), "dataset_revision": args.dataset_revision},
                      "acoustic": config.acoustic_fingerprint, "frontend": frontend_fingerprint(), "annotation": fingerprint}
+            if "audio_path" in row:
+                entry["audio_path"] = row["audio_path"]
             if sum(durations) != row["frames"] or len(durations) != len(result.ids):
                 raise RuntimeError(f"durations of {row['id']} do not match its frames/tokens")
             reasons = gate(entry, limits)

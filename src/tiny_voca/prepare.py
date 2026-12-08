@@ -20,7 +20,7 @@ import math
 import os
 from pathlib import Path
 import numpy as np
-import soundfile as sf
+from .compact import read_wave
 import torch
 from .config import Config
 from .journal import append, atomic_json, file_hash, json_safe, recover
@@ -53,7 +53,7 @@ def records(source):
         raise ValueError("input must be .csv, .jsonl or .parquet")
 
 
-def extract(wave, config):
+def extract(wave, config, prosody_only=False):
     import librosa
     c = config
     if wave.ndim != 1 or not np.isfinite(wave).all() or not wave.size:
@@ -64,15 +64,17 @@ def extract(wave, config):
     if np.max(np.abs(wave)) > 1.01 or np.sqrt(np.mean(wave**2)) < 1e-5:
         raise ValueError("audio is clipped/out of range or effectively silent")
     wave = np.pad(wave, (0, frames*c.hop-len(wave))).astype(np.float32)
-    spectrum = librosa.stft(wave, n_fft=c.n_fft, hop_length=c.hop, center=True, pad_mode="constant")[:, :frames]
-    filters = librosa.filters.mel(sr=c.sample_rate, n_fft=c.n_fft, n_mels=c.n_mels)
-    mel = np.log(np.maximum(filters @ np.abs(spectrum)**2, 1e-5)).T
     f0, voiced, _ = librosa.pyin(wave, fmin=c.f0_min, fmax=c.f0_max, sr=c.sample_rate,
                                 frame_length=c.n_fft, hop_length=c.hop, center=True, pad_mode="constant")
     f0, voiced = f0[:frames], voiced[:frames]
     pitch = np.where(voiced, np.log(np.maximum(np.nan_to_num(f0, nan=200.0), 1)/200.0), 0)
     rms = librosa.feature.rms(y=wave, frame_length=c.n_fft, hop_length=c.hop, center=True, pad_mode="constant")[0, :frames]
     prosody = np.stack((pitch, voiced.astype(np.float32), np.log(np.maximum(rms, 1e-5))), axis=-1)
+    if prosody_only:
+        return prosody
+    spectrum = librosa.stft(wave, n_fft=c.n_fft, hop_length=c.hop, center=True, pad_mode="constant")[:, :frames]
+    filters = librosa.filters.mel(sr=c.sample_rate, n_fft=c.n_fft, n_mels=c.n_mels)
+    mel = np.log(np.maximum(filters @ np.abs(spectrum)**2, 1e-5)).T
     return {"wave": torch.from_numpy(wave), "mel": torch.from_numpy(mel.astype(np.float32)),
             "prosody": torch.from_numpy(prosody.astype(np.float32))}
 
@@ -81,28 +83,18 @@ def _quiet_worker():
     torch.set_num_threads(1)
 
 
-def _prepare_one(audio, config, speaker_index, target, convert=False):
-    """Read one recording, extract its features and store them at ``target``. Returns the frame count."""
-    wave, sr = sf.read(audio, dtype="float32")
-    if convert:
-        if wave.ndim == 2:
-            wave = wave.mean(axis=1)
-        if sr != config.sample_rate:
-            from scipy.signal import resample_poly
-            divisor = math.gcd(sr, config.sample_rate)
-            wave = resample_poly(wave, config.sample_rate // divisor, sr // divisor)
-        # Match the bounded PCM signal used by the source corpus (Opus may overshoot).
-        wave = np.clip(wave, -1.0, 1.0)
-    elif sr != config.sample_rate:
-        raise ValueError(f"expected {config.sample_rate} Hz; got {sr}. Resample explicitly before preparation")
+def _prepare_one(audio, config, speaker_index, target, convert=False, compact=False):
+    wave = read_wave(audio, config, convert)
     frames = math.ceil(len(wave)/config.hop)
     if not MIN_FRAMES <= frames <= config.max_frames:
         raise ValueError("audio duration outside admission limits")
-    sample = extract(wave, config)
-    sample.update(speaker=speaker_index)
+    sample = extract(wave, config, prosody_only=compact)
     temporary = target.with_name(target.name+".tmp")
     with temporary.open("wb") as stream:
-        torch.save(sample, stream)
+        if compact:
+            np.save(stream, sample.astype(np.float16), allow_pickle=False)
+        else:
+            torch.save({**sample, "speaker": speaker_index}, stream)
         stream.flush()
         os.fsync(stream.fileno())
     os.replace(temporary, target)
@@ -117,6 +109,7 @@ def main():
     parser.add_argument("--speaker-column", default="voice_id")
     parser.add_argument("--config", type=Path)
     parser.add_argument("--split", choices=("train", "validation", "test"), required=True)
+    parser.add_argument("--compact", action="store_true", help="CSV/Opus: store only FP16 prosody and read original audio on demand")
     parser.add_argument("--resume", action="store_true", help="Skip durably accepted/rejected records from these same inputs")
     parser.add_argument("--workers", type=int, default=os.cpu_count() or 1, help="Processes for the DSP (1: all in this process)")
     args = parser.parse_args()
@@ -137,6 +130,11 @@ def prepare_split(args, c):
                 "text_column":args.text_column, "speaker_column":args.speaker_column, "speakers":list(c.speakers),
                 # Admission limits affect which rows finish as rejects, not tensor contents.
                 "admission":{"max_frames":c.max_frames, "min_frames":MIN_FRAMES}}
+    compact = getattr(args, "compact", False)
+    if compact:
+        if any(p.suffix != ".csv" for p in args.inputs):
+            raise ValueError("--compact requires CSV manifests pointing to audio files")
+        identity["storage"] = "opus-prosody-f16-v1"
     if metadata_path.exists():
         if not args.resume:
             raise FileExistsError("preparation exists; use --resume or a new directory")
@@ -207,12 +205,14 @@ def prepare_split(args, c):
                         audio = io.BytesIO(audio["bytes"]) if audio.get("bytes") is not None else source.parent / audio["path"]
                     else:
                         audio = source.parent / audio
-                    name = hashlib.sha256(identifier.encode()).hexdigest()+".pt"
+                    name = hashlib.sha256(identifier.encode()).hexdigest()+(".npy" if compact else ".pt")
                     entry = {"record_key":record_key, "id":identifier, "path":f"{args.split}/{name}", "acoustic":c.acoustic_fingerprint,
                              "text_hash":hashlib.sha256(text.strip().encode()).hexdigest(), "text":text,
                              "speaker":speaker, "source_file":str(source), "provenance":provenance}
+                    if compact:
+                        entry["audio_path"] = str(audio.resolve())
                     json.dumps(entry, ensure_ascii=False, allow_nan=False)  # Validate before expensive DSP.
-                    job = (audio, c, c.speakers.index(speaker), feature_dir/name, source.suffix == ".csv")
+                    job = (audio, c, c.speakers.index(speaker), feature_dir/name, source.suffix == ".csv", compact)
                 except Exception as error:
                     append(rejected_stream, {"record_key":record_key, "id":str(identifier), "source":str(source), "reason":f"{type(error).__name__}: {error}"})
                     rejected_count += 1
