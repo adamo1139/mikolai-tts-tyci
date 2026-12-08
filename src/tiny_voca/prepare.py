@@ -21,6 +21,7 @@ import io
 import json
 import math
 import os
+import time
 from pathlib import Path
 import numpy as np
 from unittest.mock import patch
@@ -219,6 +220,18 @@ def prepare_split(args, c):
         workers, mp_context=ctx, initializer=_quiet_worker, initargs=(compact, pitch_devices)) if workers > 1 else None
     in_flight = collections.deque()
 
+    window_start = time.monotonic()
+    window_count = 0
+
+    def report_progress():
+        nonlocal window_start, window_count
+        window_count += 1
+        if window_count == 1000:
+            now = time.monotonic()
+            print(json.dumps({"split": args.split, "accepted": accepted_count, "rejected": rejected_count,
+                              "files_per_s_last_1000": round(window_count / (now - window_start), 2)}), flush=True)
+            window_start, window_count = now, 0
+
     def settle(item):
         nonlocal accepted_count, rejected_count
         record_key, identifier, source, entry, outcome = item
@@ -236,8 +249,7 @@ def prepare_split(args, c):
             append(accepted_stream, {**entry, "frames":frames})
             accepted_count += 1
 
-        if (accepted_count + rejected_count) % 1000 == 0 and accepted_count + rejected_count:
-            print(json.dumps({"split":args.split, "accepted":accepted_count, "rejected":rejected_count}), flush=True)
+        report_progress()
 
     gpu_decode = getattr(args, "opus_cuda", False)
     if gpu_decode:
@@ -318,6 +330,7 @@ def prepare_split(args, c):
                 except Exception as error:
                     append(rejected_stream, {"record_key":record_key, "id":str(identifier), "source":str(source), "reason":f"{type(error).__name__}: {error}"})
                     rejected_count += 1
+                    report_progress()
                     continue
                 seen.add(identifier)
                 pending.append(((record_key, identifier, source, entry), job))
