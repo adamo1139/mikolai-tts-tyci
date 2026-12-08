@@ -267,7 +267,24 @@ def prepare_split(args, c):
 
     def decode_on_device(device, paths):
         with cupy.cuda.Device(device):
-            return list(decode_many(paths, backend="cuda", output="numpy", workers=1, batch_size=args.decode_batch))
+            remaining = paths
+            fallback = set()
+            while remaining:
+                try:
+                    decoded = dict(decode_many(remaining, backend="cuda", output="numpy",
+                                               workers=1, batch_size=args.decode_batch))
+                    break
+                except ValueError as error:
+                    # read_stream prefixes parser errors with the offending path.
+                    bad = next((p for p in remaining if str(error).startswith(f"{p}: ")), None)
+                    if bad is None:
+                        raise
+                    print(f"Opus CUDA: {error}; retrying this clip with soundfile", flush=True)
+                    fallback.add(bad)
+                    remaining = [p for p in remaining if p != bad]
+            else:
+                decoded = {}
+            return [(p, None if p in fallback else decoded[p]) for p in paths]
 
     def dispatch():
         opus_paths = [job[0] for _, job in pending if gpu_decode and job[0].suffix.lower() in (".opus", ".ogg")]
@@ -281,7 +298,8 @@ def prepare_split(args, c):
                 path, pcm = next(decoded)
                 if Path(path) != job[0]:
                     raise RuntimeError(f"Opus decoder returned {path}, expected {job[0]}")
-                job = (pcm, *job[1:])
+                if pcm is not None:
+                    job = (pcm, *job[1:])
             outcome = pool.submit(_prepare_one, *job) if pool else (lambda job=job: _prepare_one(*job))
             in_flight.append((*metadata, outcome))
             if len(in_flight) > 4 * workers or not pool:
