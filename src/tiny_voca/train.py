@@ -548,7 +548,8 @@ def train_run(args, world, rank, resources):
             average_parameters(system, world)
             if step > args.gan_start:
                 average_parameters(critics, world)
-        if step % args.log_every == 0 or save:
+        sample_due = bool(args.wandb) and step % 1000 == 0
+        if step % args.log_every == 0 or save or sample_due:
             if str(args.device).startswith("cuda"):
                 torch.cuda.synchronize()
             seconds = time.monotonic() - window_start
@@ -576,7 +577,11 @@ def train_run(args, world, rank, resources):
                 with (args.output / "metrics.jsonl").open("a") as stream:
                     stream.write(json.dumps(record) + "\n")
                 if run is not None:
-                    run.log(record)
+                    if sample_due:
+                        from .listening import listening_samples
+                        run.log({**record, **listening_samples(system.model)})
+                    else:
+                        run.log(record)
                 print(json.dumps(record), flush=True)
             window, window_steps, window_start = defaultdict(float), 0, time.monotonic()
         if should_stop:
