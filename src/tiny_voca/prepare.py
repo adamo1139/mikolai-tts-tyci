@@ -54,6 +54,16 @@ def records(source):
         raise ValueError("input must be .csv, .jsonl or .parquet")
 
 
+def _numpy_localmin(x, *, axis=0):
+    """Match librosa's trough rule, including ties and the trailing edge."""
+    x = np.moveaxis(x, axis, -1)
+    result = np.zeros(x.shape, dtype=bool)
+    result[..., 1:-1] = (x[..., 1:-1] < x[..., :-2]) & (x[..., 1:-1] <= x[..., 2:])
+    if x.shape[-1] > 1:
+        result[..., -1] = x[..., -1] < x[..., -2]
+    return np.moveaxis(result, -1, axis)
+
+
 def extract(wave, config, prosody_only=False):
     import librosa
     c = config
@@ -65,8 +75,15 @@ def extract(wave, config, prosody_only=False):
     if np.max(np.abs(wave)) > 1.01 or np.sqrt(np.mean(wave**2)) < 1e-5:
         raise ValueError("audio is clipped/out of range or effectively silent")
     wave = np.pad(wave, (0, frames*c.hop-len(wave))).astype(np.float32)
-    f0, voiced, _ = librosa.pyin(wave, fmin=c.f0_min, fmax=c.f0_max, sr=c.sample_rate,
-                                frame_length=c.n_fft, hop_length=c.hop, center=True, pad_mode="constant")
+    # pYIN passes strided frames to a Numba gufunc that segfaults on rigga.
+    # Preparation runs one extraction at a time per worker process.
+    original_localmin = librosa.util.localmin
+    librosa.util.localmin = _numpy_localmin
+    try:
+        f0, voiced, _ = librosa.pyin(wave, fmin=c.f0_min, fmax=c.f0_max, sr=c.sample_rate,
+                                    frame_length=c.n_fft, hop_length=c.hop, center=True, pad_mode="constant")
+    finally:
+        librosa.util.localmin = original_localmin
     f0, voiced = f0[:frames], voiced[:frames]
     pitch = np.where(voiced, np.log(np.maximum(np.nan_to_num(f0, nan=200.0), 1)/200.0), 0)
     rms = librosa.feature.rms(y=wave, frame_length=c.n_fft, hop_length=c.hop, center=True, pad_mode="constant")[0, :frames]
