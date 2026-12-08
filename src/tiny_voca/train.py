@@ -8,12 +8,14 @@ downloads and no infrastructure management happen here.
 
 import argparse
 from collections import defaultdict
+import io
 import json
 import math
 import os
 from pathlib import Path
 import time
 import torch
+import torch.distributed as dist
 from torch import nn
 from torch.nn import functional as F
 from .config import CHECKPOINT_FORMAT, Config
@@ -265,6 +267,18 @@ def validate(system, dataset, indices, device, weights=WEIGHTS, batch_size=8):
     return {key: value / weight for key, value in totals.items()}
 
 
+@torch.no_grad()
+def average_parameters(module, world):
+    params = list(module.parameters())
+    flat = torch.nn.utils.parameters_to_vector(params)
+    dist.all_reduce(flat)
+    flat.div_(world)
+    offset = 0
+    for p in params:
+        p.copy_(flat[offset:offset + p.numel()].view_as(p))
+        offset += p.numel()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--train", type=Path, required=True, help="Annotation manifest (train.jsonl)")
@@ -310,6 +324,8 @@ def main():
     parser.add_argument("--recorded-voicing", action="store_true", help="Use the pitch tracker's voicing as it is, "
                         "without marking vowel frames voiced")
     parser.add_argument("--no-preload", action="store_true", help="Load feature files lazily instead of before the first step")
+    parser.add_argument("--avg-every", type=int, default=50, help="Local optimizer steps between weight averages under torchrun")
+    parser.add_argument("--no-cache", action="store_true", help="Read training features on demand without retaining them in RAM")
     args = parser.parse_args()
     if min(args.steps, args.batch_frames, args.max_batch, args.save_every, args.keep_every, args.log_every, args.crops, args.gan_ramp) < 1:
         parser.error("steps, batch limits and intervals must be positive")
@@ -320,6 +336,25 @@ def main():
     if args.resume and args.init_from:
         parser.error("--init-from starts a new run; --resume continues one")
 
+    world = int(os.environ.get("WORLD_SIZE", "1"))
+    rank = int(os.environ.get("RANK", "0"))
+    if args.avg_every < 1:
+        parser.error("--avg-every must be positive")
+    if world > 1:
+        cuda = torch.device(args.device).type == "cuda"
+        if cuda:
+            local_rank = int(os.environ["LOCAL_RANK"])
+            torch.cuda.set_device(local_rank)
+            args.device = f"cuda:{local_rank}"
+        dist.init_process_group("nccl" if cuda else "gloo")
+    try:
+        train_run(args, world, rank)
+    finally:
+        if world > 1:
+            dist.destroy_process_group()
+
+
+def train_run(args, world, rank):
     # The budget file is re-read while training so a deliberate extension (or cut) takes effect.
     budget = {"deadline": math.inf, "checked": time.time()}
     if args.deadline_file:
@@ -339,7 +374,7 @@ def main():
     torch.manual_seed(args.seed)
     torch.backends.cuda.matmul.allow_tf32 = True
     torch.backends.cudnn.allow_tf32 = True
-    train = AnnotatedDataset(args.train, c, voiced_vowels=not args.recorded_voicing)
+    train = AnnotatedDataset(args.train, c, cache=not args.no_cache, voiced_vowels=not args.recorded_voicing)
     validation = AnnotatedDataset(args.validation, c, voiced_vowels=not args.recorded_voicing)
     check_leakage(train, validation)
     if train.annotation != validation.annotation:
@@ -348,16 +383,17 @@ def main():
         raise FileExistsError("output directory is not empty; use --resume or a new directory")
     pool = balanced_indices(train, args.subset) if args.subset else list(range(len(train)))
     validation_indices = balanced_indices(validation, args.validation_size)
-    if not args.no_preload:
+    if not args.no_preload and not args.no_cache:
         train.preload(pool)
-        validation.preload(validation_indices)
+        if rank == 0:
+            validation.preload(validation_indices)
     system, critics = TrainingSystem(c).to(args.device), Discriminators().to(args.device)
     count = sum(p.numel() for p in system.model.parameters())
     if count > 5_000_000:
         raise ValueError(f"inference parameter budget exceeded: {count:,}")
     optimizer = torch.optim.AdamW(system.parameters(), lr=args.learning_rate, betas=(0.8, 0.99), weight_decay=0.01)
     critic_optimizer = torch.optim.AdamW(critics.parameters(), lr=args.learning_rate, betas=(0.8, 0.99), weight_decay=0.0)
-    sampler = BucketSampler([train.lengths[i] for i in pool], args.batch_frames, args.max_batch, args.seed)
+    sampler = BucketSampler([train.lengths[i] for i in pool], args.batch_frames, args.max_batch, args.seed + rank)
     fingerprints = [train.fingerprint, validation.fingerprint]
     recipe = {key: getattr(args, key) for key in ("batch_frames", "max_batch", "learning_rate", "warmup", "lr_half_life", "grad_clip",
                                                    "gan_start", "gan_ratio", "gan_ramp", "feature_matching", "gan_scale_max",
@@ -365,6 +401,11 @@ def main():
                                                    "subset", "validation_size", "seed")}
     recipe["voiced_vowel_targets"] = not args.recorded_voicing
     recipe["weights"] = {**WEIGHTS, **{key: float(value) for key, value in args.weights.items()}}
+    if world > 1:
+        recipe.update(world_size=world, avg_every=args.avg_every)
+        torch.manual_seed(args.seed + rank)
+        # Keep checkpoint payloads on the host while gathering independent Adam states.
+        checkpoint_group = dist.new_group(backend="gloo")
     recipe["branched_from"] = None
     step = 0
 
@@ -377,22 +418,29 @@ def main():
         if state["config"] != c.to_dict():
             raise ValueError("checkpoint was trained with a different model configuration")
     if args.resume:
-        state = torch.load(args.resume, map_location=args.device, weights_only=True)
+        state = torch.load(args.resume, map_location="cpu", weights_only=True)
         compatible(state, "resumed")
         recipe["branched_from"] = state["recipe"].get("branched_from")
         if state["datasets"] != fingerprints or state["recipe"] != recipe:
             raise ValueError("resume recipe or dataset mismatch (use --init-from to branch a new run with a changed recipe)")
         system.load_state_dict(state["system"])
         critics.load_state_dict(state["critics"])
+        if world > 1 and rank:
+            local = torch.load(io.BytesIO(state["workers"][rank - 1]), map_location="cpu", weights_only=True)
+            state.update(local)
+            del local
         optimizer.load_state_dict(state["optimizer"])
         critic_optimizer.load_state_dict(state["critic_optimizer"])
         sampler.load_state(state["sampler"])
         torch.set_rng_state(state["torch_rng"].cpu())
         if str(args.device).startswith("cuda") and state["cuda_rng"] is not None:
-            torch.cuda.set_rng_state_all([x.cpu() for x in state["cuda_rng"]])
+            if world > 1:
+                torch.cuda.set_rng_state(state["cuda_rng"].cpu(), args.device)
+            else:
+                torch.cuda.set_rng_state_all([x.cpu() for x in state["cuda_rng"]])
         step = state["step"]
     elif args.init_from:
-        state = torch.load(args.init_from, map_location=args.device, weights_only=True)
+        state = torch.load(args.init_from, map_location="cpu", weights_only=True)
         # The symbol inventory is fixed (vocabulary size is part of the configuration),
         # so a checkpoint can be fine-tuned on another annotation run or front end.
         compatible(state, "branched", same_data=not args.new_data)
@@ -411,25 +459,46 @@ def main():
         recipe["branched_from"] = {"step": step, "recipe": state["recipe"], "datasets": state["datasets"], "loaded": loaded}
         if args.new_data:
             recipe["branched_from"].update(frontend=state["frontend"], annotation=state["annotation"])
+    if args.resume or args.init_from:
+        del state
     if step >= args.steps:
         raise ValueError("checkpoint already reached requested total steps")
-    args.output.mkdir(parents=True, exist_ok=True)
-    (args.output / "config.json").write_text(json.dumps(c.to_dict(), indent=2) + "\n")
-    (args.output / "recipe.json").write_text(json.dumps({**recipe, "annotation": train.annotation, "frontend": frontend_fingerprint(),
-                                                         "train_utterances": len(pool), "datasets": fingerprints}, indent=2) + "\n")
-    print(json.dumps({"inference_parameters": count, "training_only_parameters": sum(p.numel() for p in system.mel_head.parameters())
-                      + sum(p.numel() for p in critics.parameters()), "train_utterances": len(pool), "start_step": step,
-                      "branched": bool(args.init_from), "resumed": bool(args.resume)}), flush=True)
+    if world > 1:
+        dist.barrier()
+    if rank == 0:
+        args.output.mkdir(parents=True, exist_ok=True)
+        (args.output / "config.json").write_text(json.dumps(c.to_dict(), indent=2) + "\n")
+        (args.output / "recipe.json").write_text(json.dumps({**recipe, "annotation": train.annotation, "frontend": frontend_fingerprint(),
+                                                             "train_utterances": len(pool), "datasets": fingerprints}, indent=2) + "\n")
+        print(json.dumps({"inference_parameters": count, "training_only_parameters": sum(p.numel() for p in system.mel_head.parameters())
+                          + sum(p.numel() for p in critics.parameters()), "train_utterances": len(pool), "start_step": step,
+                          "branched": bool(args.init_from), "resumed": bool(args.resume)}), flush=True)
     start = time.monotonic()
     system.train()
 
     def snapshot():
-        return {"format_version": CHECKPOINT_FORMAT, "config": c.to_dict(), "frontend": frontend_fingerprint(), "annotation": train.annotation,
-                "step": step, "datasets": fingerprints, "recipe": recipe, "system": system.state_dict(), "critics": critics.state_dict(),
-                "optimizer": optimizer.state_dict(), "critic_optimizer": critic_optimizer.state_dict(), "sampler": sampler.state(),
-                "torch_rng": torch.get_rng_state(), "cuda_rng": torch.cuda.get_rng_state_all() if str(args.device).startswith("cuda") else None}
+        cuda_rng = None
+        if str(args.device).startswith("cuda"):
+            cuda_rng = torch.cuda.get_rng_state(args.device) if world > 1 else torch.cuda.get_rng_state_all()
+        local = {"optimizer": optimizer.state_dict(), "critic_optimizer": critic_optimizer.state_dict(),
+                 "sampler": sampler.state(), "torch_rng": torch.get_rng_state(), "cuda_rng": cuda_rng}
+        workers = []
+        if world > 1:
+            stream = io.BytesIO()
+            if rank:
+                torch.save(local, stream)
+            gathered = [None] * world if rank == 0 else None
+            dist.gather_object(stream.getvalue(), gathered, dst=0, group=checkpoint_group)
+            if rank:
+                return None
+            workers = gathered[1:]
+        return {"format_version": CHECKPOINT_FORMAT, "config": c.to_dict(), "frontend": frontend_fingerprint(),
+                "annotation": train.annotation, "step": step, "datasets": fingerprints, "recipe": recipe,
+                "system": system.state_dict(), "critics": critics.state_dict(), "workers": workers, **local}
     if step == args.gan_start and not args.resume:
-        atomic_save(snapshot(), args.output / f"step-{step:08d}.pt")
+        state = snapshot()
+        if rank == 0:
+            atomic_save(state, args.output / f"step-{step:08d}.pt")
     window, window_steps, window_start = defaultdict(float), 0, time.monotonic()
     thermostat = Thermostat(args.max_temp, log=lambda message: print(json.dumps({"thermal": message}, ensure_ascii=False), flush=True))
     while step < args.steps:
@@ -445,8 +514,16 @@ def main():
         elapsed = time.monotonic() - start
         should_stop = (elapsed >= args.max_seconds or step == args.steps or time.time() >= deadline()
                        or (args.stop_file is not None and args.stop_file.exists()))
+        if world > 1:
+            stop = torch.tensor(int(should_stop), device=args.device)
+            dist.all_reduce(stop, op=dist.ReduceOp.MAX)
+            should_stop = bool(stop.item())
         retain = step == args.gan_start or step % args.keep_every == 0
         save = step % args.save_every == 0 or should_stop or retain
+        if world > 1 and (step % args.avg_every == 0 or save):
+            average_parameters(system, world)
+            if step > args.gan_start:
+                average_parameters(critics, world)
         if step % args.log_every == 0 or save:
             if str(args.device).startswith("cuda"):
                 torch.cuda.synchronize()
@@ -455,16 +532,26 @@ def main():
             record.update(step=step, elapsed_seconds=elapsed, steps_per_second=window_steps / max(seconds, 1e-9),
                           audio_seconds_per_second=window["frames"] * c.hop / c.sample_rate / max(seconds, 1e-9),
                           learning_rate=optimizer.param_groups[0]["lr"])
-            if save:
+            if world > 1:
+                names = sorted(window)
+                totals = torch.tensor([window[name] for name in names], dtype=torch.float64, device=args.device)
+                dist.all_reduce(totals)
+                for name, value in zip(names, totals.tolist()):
+                    record[name] = value if name in ("frames", "utterances") else value / (world * window_steps)
+                record["audio_seconds_per_second"] = record["frames"] * c.hop / c.sample_rate / max(seconds, 1e-9)
+            if save and rank == 0:
                 record.update(validate(system, validation, validation_indices, args.device, recipe["weights"]))
+            if save:
                 state = snapshot()
+            if save and rank == 0:
                 atomic_save(state, args.output / "last.pt")
                 export_model(system.model, args.output / "inference.pt", step, train.annotation)
                 if retain:
                     atomic_save(state, args.output / f"step-{step:08d}.pt")
-            with (args.output / "metrics.jsonl").open("a") as stream:
-                stream.write(json.dumps(record) + "\n")
-            print(json.dumps(record), flush=True)
+            if rank == 0:
+                with (args.output / "metrics.jsonl").open("a") as stream:
+                    stream.write(json.dumps(record) + "\n")
+                print(json.dumps(record), flush=True)
             window, window_steps, window_start = defaultdict(float), 0, time.monotonic()
         if should_stop:
             break

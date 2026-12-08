@@ -10,6 +10,7 @@ No network access: use the HF CLI separately to obtain a pinned dataset snapshot
 
 import argparse
 import collections
+import csv
 import concurrent.futures
 import fcntl
 import hashlib
@@ -28,7 +29,15 @@ MIN_FRAMES = 32
 
 
 def records(source):
-    if source.suffix == ".jsonl":
+    if source.suffix == ".csv":
+        with source.open(encoding="utf-8-sig", newline="") as stream:
+            rows = csv.DictReader(stream)
+            if not {"filename", "whisper_phonemes"} <= set(rows.fieldnames or []):
+                raise ValueError(f"{source}: expected BlueTTS columns filename and whisper_phonemes")
+            for row in rows:
+                yield {"id": row["filename"], "audio": row["filename"],
+                       "text": row["whisper_phonemes"], "voice_id": "poziomka"}
+    elif source.suffix == ".jsonl":
         with source.open(encoding="utf-8") as stream:
             for line in stream:
                 if line.strip():
@@ -41,7 +50,7 @@ def records(source):
         for batch in pq.ParquetFile(source).iter_batches(batch_size=16):
             yield from batch.to_pylist()
     else:
-        raise ValueError("input must be .jsonl or .parquet")
+        raise ValueError("input must be .csv, .jsonl or .parquet")
 
 
 def extract(wave, config):
@@ -72,10 +81,19 @@ def _quiet_worker():
     torch.set_num_threads(1)
 
 
-def _prepare_one(audio, config, speaker_index, target):
+def _prepare_one(audio, config, speaker_index, target, convert=False):
     """Read one recording, extract its features and store them at ``target``. Returns the frame count."""
     wave, sr = sf.read(audio, dtype="float32")
-    if sr != config.sample_rate:
+    if convert:
+        if wave.ndim == 2:
+            wave = wave.mean(axis=1)
+        if sr != config.sample_rate:
+            from scipy.signal import resample_poly
+            divisor = math.gcd(sr, config.sample_rate)
+            wave = resample_poly(wave, config.sample_rate // divisor, sr // divisor)
+        # Match the bounded PCM signal used by the source corpus (Opus may overshoot).
+        wave = np.clip(wave, -1.0, 1.0)
+    elif sr != config.sample_rate:
         raise ValueError(f"expected {config.sample_rate} Hz; got {sr}. Resample explicitly before preparation")
     frames = math.ceil(len(wave)/config.hop)
     if not MIN_FRAMES <= frames <= config.max_frames:
@@ -194,7 +212,7 @@ def prepare_split(args, c):
                              "text_hash":hashlib.sha256(text.strip().encode()).hexdigest(), "text":text,
                              "speaker":speaker, "source_file":str(source), "provenance":provenance}
                     json.dumps(entry, ensure_ascii=False, allow_nan=False)  # Validate before expensive DSP.
-                    job = (audio, c, c.speakers.index(speaker), feature_dir/name)
+                    job = (audio, c, c.speakers.index(speaker), feature_dir/name, source.suffix == ".csv")
                 except Exception as error:
                     append(rejected_stream, {"record_key":record_key, "id":str(identifier), "source":str(source), "reason":f"{type(error).__name__}: {error}"})
                     rejected_count += 1
