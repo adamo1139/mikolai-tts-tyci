@@ -88,7 +88,7 @@ def _prepare_one(audio, config, speaker_index, target, convert=False, compact=Fa
     frames = math.ceil(len(wave)/config.hop)
     if not MIN_FRAMES <= frames <= config.max_frames:
         raise ValueError("audio duration outside admission limits")
-    sample = extract(wave, config, prosody_only=compact)
+    sample = extract(wave, config, prosody_only=True) if compact else extract(wave, config)
     temporary = target.with_name(target.name+".tmp")
     with temporary.open("wb") as stream:
         if compact:
