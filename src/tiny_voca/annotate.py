@@ -19,6 +19,8 @@ output directory, which is how stale tokens/durations are invalidated.
 import argparse
 from collections import Counter, defaultdict
 import concurrent.futures
+import multiprocessing
+from itertools import islice
 import hashlib
 import json
 from pathlib import Path
@@ -56,6 +58,15 @@ def text_key(text):
     return hashlib.sha256(text.strip().encode()).hexdigest()
 
 
+def _parallel_map(pool, fn, values, workers):
+    if pool is None:
+        yield from map(fn, values)
+        return
+    iterator = iter(values)
+    while batch := list(islice(iterator, workers * 16)):
+        yield from pool.map(fn, batch)
+
+
 def phonemize_texts(rows, cache, workers=16, log=print):
     known = {}
     for record in recover(cache):
@@ -69,8 +80,8 @@ def phonemize_texts(rows, cache, workers=16, log=print):
             todo[row["text_hash"]] = row["text"]
     if todo:
         log(f"phonemizing {len(todo)} distinct texts")
-        with cache.open("a", encoding="utf-8") as stream, concurrent.futures.ThreadPoolExecutor(workers) as pool:
-            for key, result in zip(todo, pool.map(phonemize, todo.values())):
+        with cache.open("a", encoding="utf-8") as stream, concurrent.futures.ProcessPoolExecutor(workers, mp_context=multiprocessing.get_context("spawn")) as pool:
+            for key, result in zip(todo, _parallel_map(pool, phonemize, todo.values(), workers)):
                 known[key] = result
                 append(stream, {"text_hash": key, "symbols": list(result.symbols), "stress": list(result.stress),
                                 "unknown": list(result.unknown)}, sync=False)
@@ -138,6 +149,31 @@ def quantiles(values):
     return {str(q): round(float(np.percentile(values, q)), 4) for q in (0, 1, 5, 25, 50, 75, 95, 99, 100)}
 
 
+def _start_alignment_worker(devices):
+    global _worker_recognizer
+    device = devices.get()
+    torch.set_num_threads(1)
+    torch.cuda.set_device(device)
+    _worker_recognizer = PhoneRecognizer(f"cuda:{device}")
+
+
+def _align_record(job, recognizer=None):
+    row, phonemes, features, config, settings = job
+    item = load_features(features / row["path"], row, config)
+    voiced = item["prosody"][:, 1].numpy()
+    try:
+        if len(voiced) != row["frames"]:
+            raise ValueError("frame count differs from the manifest")
+        durations, qc = align_utterance(recognizer or _worker_recognizer, phonemes, item["wave"].numpy(),
+                                        voiced, config, settings)
+        record = {"id": row["id"], "ok": True, "durations": durations, "qc": qc}
+    except (ValueError, RuntimeError) as error:
+        if "cuda" in str(error).lower():
+            raise
+        record = {"id": row["id"], "ok": False, "reason": f"{type(error).__name__}: {error}"}
+    return record, voiced > 0.5
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--features", type=Path, required=True, help="Directory with <split>.jsonl acoustic manifests")
@@ -145,6 +181,8 @@ def main():
     parser.add_argument("--dataset-revision", required=True)
     parser.add_argument("--config", type=Path)
     parser.add_argument("--device", default="cuda")
+    parser.add_argument("--phoneme-workers", type=int, default=4)
+    parser.add_argument("--align-gpus", type=int, default=1, help="Independent alignment processes, one per visible GPU")
     parser.add_argument("--splits", nargs="+", default=list(SPLITS), choices=SPLITS)
     parser.add_argument("--limit", type=int, help="Annotate only the first N rows per split (smoke test; never complete)")
     parser.add_argument("--resume", action="store_true")
@@ -173,10 +211,20 @@ def main():
     rows = {split: load_acoustic_rows(args.features, split, config) for split in args.splits}
     if args.limit:
         rows = {split: value[:args.limit] for split, value in rows.items()}
-    recognizer = PhoneRecognizer(args.device)
+    if args.phoneme_workers < 1 or args.align_gpus < 1:
+        parser.error("worker and GPU counts must be positive")
+    if args.align_gpus > 1:
+        if args.device != "cuda" or torch.cuda.device_count() < args.align_gpus:
+            parser.error("--align-gpus requires --device cuda and enough visible GPUs")
+        from huggingface_hub import hf_hub_download
+        revision = Path(hf_hub_download(ALIGNER_MODEL, "vocab.json", local_files_only=True)).parent.name
+        recognizer = None
+    else:
+        recognizer = PhoneRecognizer(args.device)
+        revision = recognizer.revision
     identity = {
         "annotation_version": ANNOTATION_VERSION, "acoustic": config.acoustic_fingerprint, "frontend": frontend_fingerprint(),
-        **frontend_runtime(), "aligner": {"model": ALIGNER_MODEL, "revision": recognizer.revision},
+        **frontend_runtime(), "aligner": {"model": ALIGNER_MODEL, "revision": revision},
         "alignment": settings.to_dict(), "dataset_revision": args.dataset_revision, "limit": args.limit,
         "sources": {split: file_hash(args.features / (split + ".jsonl")) for split in args.splits},
     }
@@ -192,7 +240,7 @@ def main():
     (args.output / "raw").mkdir(exist_ok=True)
 
     every = [row for split in args.splits for row in rows[split]]
-    phonemes = phonemize_texts(every, args.output / "phonemes.jsonl", log=log)
+    phonemes = phonemize_texts(every, args.output / "phonemes.jsonl", workers=args.phoneme_workers, log=log)
     hashes = {split: {row["text_hash"] for row in rows[split]} for split in args.splits}
     for i, a in enumerate(args.splits):
         for b in args.splits[i + 1:]:
@@ -202,28 +250,35 @@ def main():
     # 1. CTC alignment, journalled per utterance.
     raw = {}
     voicing = {}
-    for split in args.splits:
-        journal = args.output / "raw" / (split + ".jsonl")
-        done = {record["id"]: record for record in recover(journal)}
-        pending = [row for row in rows[split] if row["id"] not in done]
-        log(f"aligning {split}: {len(pending)} pending, {len(done)} done")
-        with journal.open("a", encoding="utf-8") as stream:
-            for count, row in enumerate(pending, 1):
-                item = load_features(args.features / row["path"], row, config)
-                voicing[row["id"]] = item["prosody"][:, 1].numpy() > 0.5
-                try:
-                    if item["prosody"].shape[0] != row["frames"]:
-                        raise ValueError("frame count differs from the manifest")
-                    durations, qc = align_utterance(recognizer, phonemes[row["text_hash"]], item["wave"].numpy(),
-                                                    item["prosody"][:, 1].numpy(), config, settings)
-                    record = {"id": row["id"], "ok": True, "durations": durations, "qc": qc}
-                except (ValueError, RuntimeError) as error:
-                    record = {"id": row["id"], "ok": False, "reason": f"{type(error).__name__}: {error}"}
-                append(stream, record, sync=count % 200 == 0 or count == len(pending))
-                done[row["id"]] = record
-                if count % 500 == 0:
-                    log(f"aligned {split} {count}/{len(pending)}")
-        raw[split] = done
+    pool = None
+    if args.align_gpus > 1:
+        ctx = multiprocessing.get_context("spawn")
+        devices = ctx.Queue()
+        for device in range(args.align_gpus):
+            devices.put(device)
+        pool = concurrent.futures.ProcessPoolExecutor(args.align_gpus, mp_context=ctx,
+                                                      initializer=_start_alignment_worker, initargs=(devices,))
+    try:
+        for split in args.splits:
+            journal = args.output / "raw" / (split + ".jsonl")
+            done = {record["id"]: record for record in recover(journal)}
+            pending = [row for row in rows[split] if row["id"] not in done]
+            log(f"aligning {split}: {len(pending)} pending, {len(done)} done")
+            with journal.open("a", encoding="utf-8") as stream:
+                jobs = ((r, phonemes[r["text_hash"]], args.features, config, settings) for r in pending)
+                results = (_parallel_map(pool, _align_record, jobs, args.align_gpus) if pool else
+                           (_align_record(job, recognizer) for job in jobs))
+                for count, (record, voiced) in enumerate(results, 1):
+                    voicing[record["id"]] = voiced
+                    append(stream, record, sync=count % 200 == 0 or count == len(pending))
+                    done[record["id"]] = record
+                    if count % 500 == 0:
+                        log(f"aligned {split} {count}/{len(pending)}")
+            raw[split] = done
+    finally:
+        if pool:
+            pool.shutdown(cancel_futures=True)
+            devices.close()
     del recognizer
     if args.device.startswith("cuda"):
         torch.cuda.empty_cache()
