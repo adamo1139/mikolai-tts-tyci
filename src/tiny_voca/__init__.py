@@ -5,6 +5,13 @@ is used only by the annotation step, and an ASR model only by evaluation.
 """
 
 from .config import Config
-from .model import TinyVoca
+
 
 __all__ = ["Config", "TinyVoca"]
+
+
+def __getattr__(name):
+    if name == "TinyVoca":
+        from .model import TinyVoca
+        return TinyVoca
+    raise AttributeError(name)

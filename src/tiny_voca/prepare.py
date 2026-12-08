@@ -12,6 +12,8 @@ import argparse
 import collections
 import csv
 import concurrent.futures
+from concurrent.futures.process import BrokenProcessPool
+import multiprocessing
 import fcntl
 import hashlib
 import io
@@ -20,8 +22,7 @@ import math
 import os
 from pathlib import Path
 import numpy as np
-from .compact import read_wave
-import torch
+from .audio import read_wave
 from .config import Config
 from .journal import append, atomic_json, file_hash, json_safe, recover
 
@@ -75,12 +76,15 @@ def extract(wave, config, prosody_only=False):
     spectrum = librosa.stft(wave, n_fft=c.n_fft, hop_length=c.hop, center=True, pad_mode="constant")[:, :frames]
     filters = librosa.filters.mel(sr=c.sample_rate, n_fft=c.n_fft, n_mels=c.n_mels)
     mel = np.log(np.maximum(filters @ np.abs(spectrum)**2, 1e-5)).T
+    import torch
     return {"wave": torch.from_numpy(wave), "mel": torch.from_numpy(mel.astype(np.float32)),
             "prosody": torch.from_numpy(prosody.astype(np.float32))}
 
 
-def _quiet_worker():
-    torch.set_num_threads(1)
+def _quiet_worker(compact):
+    if not compact:
+        import torch
+        torch.set_num_threads(1)
 
 
 def _prepare_one(audio, config, speaker_index, target, convert=False, compact=False):
@@ -94,6 +98,7 @@ def _prepare_one(audio, config, speaker_index, target, convert=False, compact=Fa
         if compact:
             np.save(stream, sample.astype(np.float16), allow_pickle=False)
         else:
+            import torch
             torch.save({**sample, "speaker": speaker_index}, stream)
         stream.flush()
         os.fsync(stream.fileno())
@@ -150,6 +155,16 @@ def prepare_split(args, c):
     feature_dir = args.output / args.split
     feature_dir.mkdir(exist_ok=True)
     entries, rejected = recover(manifest), recover(rejects)
+    valid_rejections = [r for r in rejected if not r["reason"].startswith("BrokenProcessPool:")]
+    if len(valid_rejections) != len(rejected):
+        temporary = rejects.with_suffix(".jsonl.tmp")
+        with temporary.open("w", encoding="utf-8") as stream:
+            for row in valid_rejections:
+                stream.write(json.dumps(row, ensure_ascii=False) + "\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, rejects)
+        rejected = valid_rejections
     done = {r["record_key"] for r in entries+rejected}
     seen = {r["id"] for r in entries}
     for entry in entries:
@@ -159,7 +174,8 @@ def prepare_split(args, c):
     # The DSP (pYIN above all) runs in worker processes; results are journalled
     # in input order by this process, so the manifest is the same for any --workers.
     workers = getattr(args, "workers", 1)
-    pool = concurrent.futures.ProcessPoolExecutor(workers, initializer=_quiet_worker) if workers > 1 else None
+    pool = concurrent.futures.ProcessPoolExecutor(
+        workers, mp_context=multiprocessing.get_context("spawn"), initializer=_quiet_worker, initargs=(compact,)) if workers > 1 else None
     in_flight = collections.deque()
 
     def settle(item):
@@ -167,6 +183,8 @@ def prepare_split(args, c):
         record_key, identifier, source, entry, outcome = item
         try:
             frames = outcome.result() if pool else outcome()
+        except BrokenProcessPool:
+            raise
         except Exception as error:
             append(rejected_stream, {"record_key":record_key, "id":str(identifier), "source":str(source), "reason":f"{type(error).__name__}: {error}"})
             rejected_count += 1
