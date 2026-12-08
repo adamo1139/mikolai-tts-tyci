@@ -22,7 +22,7 @@ import math
 import os
 from pathlib import Path
 import numpy as np
-from .audio import read_wave
+from .audio import read_wave, convert_wave
 from .config import Config
 from .journal import append, atomic_json, file_hash, json_safe, recover
 
@@ -105,7 +105,10 @@ def _quiet_worker(compact):
 
 
 def _prepare_one(audio, config, speaker_index, target, convert=False, compact=False):
-    wave = read_wave(audio, config, convert)
+    if isinstance(audio, np.ndarray):
+        wave = convert_wave(audio.astype(np.float32) / 32768, 48000, config)
+    else:
+        wave = read_wave(audio, config, convert)
     frames = math.ceil(len(wave)/config.hop)
     if not MIN_FRAMES <= frames <= config.max_frames:
         raise ValueError("audio duration outside admission limits")
@@ -133,6 +136,8 @@ def main():
     parser.add_argument("--split", choices=("train", "validation", "test"), required=True)
     parser.add_argument("--compact", action="store_true", help="CSV/Opus: store only FP16 prosody and read original audio on demand")
     parser.add_argument("--resume", action="store_true", help="Skip durably accepted/rejected records from these same inputs")
+    parser.add_argument("--opus-cuda", action="store_true", help="Batch-decode Ogg Opus on the first visible GPU")
+    parser.add_argument("--decode-batch", type=int, default=64)
     parser.add_argument("--workers", type=int, default=os.cpu_count() or 1, help="Processes for the DSP (1: all in this process)")
     args = parser.parse_args()
     c = Config.from_dict(json.loads(args.config.read_text())) if args.config else Config()
@@ -210,6 +215,30 @@ def prepare_split(args, c):
             append(accepted_stream, {**entry, "frames":frames})
             accepted_count += 1
 
+    gpu_decode = getattr(args, "opus_cuda", False)
+    if gpu_decode:
+        from opus_gpu import decode_many
+        if not compact or args.decode_batch < 1:
+            raise ValueError("--opus-cuda requires --compact and a positive --decode-batch")
+    pending = []
+
+    def dispatch():
+        opus_paths = [job[0] for _, job in pending if gpu_decode and job[0].suffix.lower() in (".opus", ".ogg")]
+        decoded = iter(())
+        if opus_paths:
+            decoded = iter(decode_many(opus_paths, backend="cuda", output="numpy", batch_size=args.decode_batch))
+        for metadata, job in pending:
+            if gpu_decode and job[0].suffix.lower() in (".opus", ".ogg"):
+                path, pcm = next(decoded)
+                if Path(path) != job[0]:
+                    raise RuntimeError(f"Opus decoder returned {path}, expected {job[0]}")
+                job = (pcm, *job[1:])
+            outcome = pool.submit(_prepare_one, *job) if pool else (lambda job=job: _prepare_one(*job))
+            in_flight.append((*metadata, outcome))
+            if len(in_flight) > 4 * workers or not pool:
+                settle(in_flight.popleft())
+        pending.clear()
+
     with manifest.open("a", encoding="utf-8") as accepted_stream, rejects.open("a", encoding="utf-8") as rejected_stream:
         for source_index, source in enumerate(args.inputs):
             for index, row in enumerate(records(source)):
@@ -253,12 +282,12 @@ def prepare_split(args, c):
                     rejected_count += 1
                     continue
                 seen.add(identifier)
-                outcome = pool.submit(_prepare_one, *job) if pool else (lambda job=job: _prepare_one(*job))
-                in_flight.append((record_key, identifier, source, entry, outcome))
-                while len(in_flight) > 4 * max(workers, 1) or (not pool and in_flight):
-                    settle(in_flight.popleft())
+                pending.append(((record_key, identifier, source, entry), job))
+                if not gpu_decode or len(pending) >= args.decode_batch:
+                    dispatch()
                 if (accepted_count + rejected_count) % 1000 == 0 and accepted_count + rejected_count:
                     print(json.dumps({"split":args.split, "accepted":accepted_count, "rejected":rejected_count}), flush=True)
+        dispatch()
         while in_flight:
             settle(in_flight.popleft())
     if pool:
