@@ -2,7 +2,7 @@
 import numpy as np
 
 
-def viterbi(prob, transition, *, p_init):
+def viterbi(prob, transition, *, p_init, transition_min_prob=None):
     import cupy as cp
 
     states, steps = prob.shape[-2:]
@@ -10,8 +10,14 @@ def viterbi(prob, transition, *, p_init):
         raise ValueError(f"unsupported pYIN lattice: {prob.shape}")
     eps = np.finfo(prob.dtype).tiny
     # Pack incoming nonzero transitions, with adjacent destinations contiguous.
-    dest, source = np.nonzero(transition.T)
+    threshold = 0.0 if transition_min_prob is None else float(transition_min_prob)
+    if not np.isfinite(threshold) or threshold < 0:
+        raise ValueError(f"invalid transition_min_prob: {threshold}")
+    eligible = transition.T >= threshold if threshold else transition.T > 0
+    dest, source = np.nonzero(eligible)
     counts = np.bincount(dest, minlength=states)
+    if np.any(counts == 0):
+        raise ValueError("transition threshold leaves a state without predecessors")
     slot = np.arange(len(dest)) - np.repeat(np.cumsum(counts) - counts, counts)
     sources = np.zeros((counts.max(), states), dtype=np.int32)
     weights = np.full(sources.shape, -np.inf)
@@ -61,6 +67,6 @@ def viterbi(prob, transition, *, p_init):
     }
     """, "best_path")
     kernel((1,), (states,), (observations, initial, cp.asarray(sources), cp.asarray(weights),
-           back, path, np.int32(states), np.int32(steps), np.int32(len(sources)), np.float64(np.log(eps))),
+           back, path, np.int32(states), np.int32(steps), np.int32(len(sources)), np.float64(-np.inf if threshold else np.log(eps))),
            shared_mem=states * 8)
     return path.get().reshape((*prob.shape[:-2], steps))

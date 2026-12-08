@@ -184,7 +184,9 @@ def prepare_split(args, c):
     feature_dir = args.output / args.split
     feature_dir.mkdir(exist_ok=True)
     entries, rejected = recover(manifest), recover(rejects)
-    valid_rejections = [r for r in rejected if not r["reason"].startswith("BrokenProcessPool:")]
+    incompatible_viterbi = "TypeError: viterbi() got an unexpected keyword argument 'transition_min_prob'"
+    valid_rejections = [r for r in rejected if r["reason"] != incompatible_viterbi
+                        and not r["reason"].startswith("BrokenProcessPool:")]
     if len(valid_rejections) != len(rejected):
         temporary = rejects.with_suffix(".jsonl.tmp")
         with temporary.open("w", encoding="utf-8") as stream:
@@ -193,6 +195,7 @@ def prepare_split(args, c):
             stream.flush()
             os.fsync(stream.fileno())
         os.replace(temporary, rejects)
+        print(f"Retrying {len(rejected) - len(valid_rejections)} interrupted or failed worker records", flush=True)
         rejected = valid_rejections
     done = {r["record_key"] for r in entries+rejected}
     seen = {r["id"] for r in entries}
@@ -221,7 +224,7 @@ def prepare_split(args, c):
         record_key, identifier, source, entry, outcome = item
         try:
             frames = outcome.result() if pool else outcome()
-        except BrokenProcessPool:
+        except (BrokenProcessPool, TypeError):
             raise
         except Exception as error:
             if cuda_viterbi and type(error).__module__.startswith(("cupy", "cuda")):
