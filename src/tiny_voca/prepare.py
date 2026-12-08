@@ -9,6 +9,7 @@ No network access: use the HF CLI separately to obtain a pinned dataset snapshot
 """
 
 import argparse
+from contextlib import nullcontext
 import collections
 import csv
 import concurrent.futures
@@ -22,6 +23,7 @@ import math
 import os
 from pathlib import Path
 import numpy as np
+from unittest.mock import patch
 from .audio import read_wave, convert_wave
 from .config import Config
 from .journal import append, atomic_json, file_hash, json_safe, recover
@@ -64,7 +66,7 @@ def _numpy_localmin(x, *, axis=0):
     return np.moveaxis(result, -1, axis)
 
 
-def extract(wave, config, prosody_only=False):
+def extract(wave, config, prosody_only=False, cuda_viterbi=False):
     import librosa
     c = config
     if wave.ndim != 1 or not np.isfinite(wave).all() or not wave.size:
@@ -77,13 +79,13 @@ def extract(wave, config, prosody_only=False):
     wave = np.pad(wave, (0, frames*c.hop-len(wave))).astype(np.float32)
     # pYIN passes strided frames to a Numba gufunc that segfaults on rigga.
     # Preparation runs one extraction at a time per worker process.
-    original_localmin = librosa.util.localmin
-    librosa.util.localmin = _numpy_localmin
-    try:
+    tracker = nullcontext()
+    if cuda_viterbi:
+        from .pyin_cuda import viterbi
+        tracker = patch.object(librosa.sequence, "viterbi", viterbi)
+    with patch.object(librosa.util, "localmin", _numpy_localmin), tracker:
         f0, voiced, _ = librosa.pyin(wave, fmin=c.f0_min, fmax=c.f0_max, sr=c.sample_rate,
-                                    frame_length=c.n_fft, hop_length=c.hop, center=True, pad_mode="constant")
-    finally:
-        librosa.util.localmin = original_localmin
+                                     frame_length=c.n_fft, hop_length=c.hop, center=True, pad_mode="constant")
     f0, voiced = f0[:frames], voiced[:frames]
     pitch = np.where(voiced, np.log(np.maximum(np.nan_to_num(f0, nan=200.0), 1)/200.0), 0)
     rms = librosa.feature.rms(y=wave, frame_length=c.n_fft, hop_length=c.hop, center=True, pad_mode="constant")[0, :frames]
@@ -98,13 +100,16 @@ def extract(wave, config, prosody_only=False):
             "prosody": torch.from_numpy(prosody.astype(np.float32))}
 
 
-def _quiet_worker(compact):
+def _quiet_worker(compact, pitch_devices):
+    if pitch_devices:
+        import cupy
+        cupy.cuda.Device(pitch_devices.get()).use()
     if not compact:
         import torch
         torch.set_num_threads(1)
 
 
-def _prepare_one(audio, config, speaker_index, target, convert=False, compact=False):
+def _prepare_one(audio, config, speaker_index, target, convert=False, compact=False, cuda_viterbi=False):
     if isinstance(audio, np.ndarray):
         wave = convert_wave(audio.astype(np.float32) / 32768, 48000, config)
     else:
@@ -112,7 +117,7 @@ def _prepare_one(audio, config, speaker_index, target, convert=False, compact=Fa
     frames = math.ceil(len(wave)/config.hop)
     if not MIN_FRAMES <= frames <= config.max_frames:
         raise ValueError("audio duration outside admission limits")
-    sample = extract(wave, config, prosody_only=True) if compact else extract(wave, config)
+    sample = extract(wave, config, prosody_only=True, cuda_viterbi=cuda_viterbi) if compact else extract(wave, config)
     temporary = target.with_name(target.name+".tmp")
     with temporary.open("wb") as stream:
         if compact:
@@ -136,8 +141,10 @@ def main():
     parser.add_argument("--split", choices=("train", "validation", "test"), required=True)
     parser.add_argument("--compact", action="store_true", help="CSV/Opus: store only FP16 prosody and read original audio on demand")
     parser.add_argument("--resume", action="store_true", help="Skip durably accepted/rejected records from these same inputs")
-    parser.add_argument("--opus-cuda", action="store_true", help="Batch-decode Ogg Opus on the first visible GPU")
-    parser.add_argument("--decode-batch", type=int, default=64)
+    parser.add_argument("--opus-cuda", action="store_true", help="Batch-decode Ogg Opus on visible GPUs")
+    parser.add_argument("--decode-batch", type=int, default=256, help="Opus files per GPU launch")
+    parser.add_argument("--pyin-cuda", action="store_true", help="Run the pYIN Viterbi search on the decode GPUs")
+    parser.add_argument("--decode-gpus", type=int, default=1, help="Number of visible GPUs to decode concurrently")
     parser.add_argument("--workers", type=int, default=os.cpu_count() or 1, help="Processes for the DSP (1: all in this process)")
     args = parser.parse_args()
     c = Config.from_dict(json.loads(args.config.read_text())) if args.config else Config()
@@ -196,8 +203,17 @@ def prepare_split(args, c):
     # The DSP (pYIN above all) runs in worker processes; results are journalled
     # in input order by this process, so the manifest is the same for any --workers.
     workers = getattr(args, "workers", 1)
+    cuda_viterbi = getattr(args, "pyin_cuda", False)
+    devices = getattr(args, "decode_gpus", 1)
+    if cuda_viterbi and (not args.opus_cuda or workers < devices):
+        raise ValueError("--pyin-cuda requires --opus-cuda and at least one worker per requested GPU")
+    ctx = multiprocessing.get_context("spawn")
+    pitch_devices = ctx.Queue() if cuda_viterbi and workers > 1 else None
+    if pitch_devices:
+        for index in range(workers):
+            pitch_devices.put(index % devices)
     pool = concurrent.futures.ProcessPoolExecutor(
-        workers, mp_context=multiprocessing.get_context("spawn"), initializer=_quiet_worker, initargs=(compact,)) if workers > 1 else None
+        workers, mp_context=ctx, initializer=_quiet_worker, initargs=(compact, pitch_devices)) if workers > 1 else None
     in_flight = collections.deque()
 
     def settle(item):
@@ -208,6 +224,8 @@ def prepare_split(args, c):
         except BrokenProcessPool:
             raise
         except Exception as error:
+            if cuda_viterbi and type(error).__module__.startswith(("cupy", "cuda")):
+                raise
             append(rejected_stream, {"record_key":record_key, "id":str(identifier), "source":str(source), "reason":f"{type(error).__name__}: {error}"})
             rejected_count += 1
         else:
@@ -215,18 +233,34 @@ def prepare_split(args, c):
             append(accepted_stream, {**entry, "frames":frames})
             accepted_count += 1
 
+        if (accepted_count + rejected_count) % 1000 == 0 and accepted_count + rejected_count:
+            print(json.dumps({"split":args.split, "accepted":accepted_count, "rejected":rejected_count}), flush=True)
+
     gpu_decode = getattr(args, "opus_cuda", False)
     if gpu_decode:
+        import cupy
         from opus_gpu import decode_many
         if not compact or args.decode_batch < 1:
             raise ValueError("--opus-cuda requires --compact and a positive --decode-batch")
+        visible = cupy.cuda.runtime.getDeviceCount()
+        if not 1 <= devices <= visible:
+            raise ValueError(f"--decode-gpus {devices} requested with {visible} CUDA devices visible")
+        print(f"Opus CUDA: {devices} GPU(s), {args.decode_batch} clips per GPU, {workers} DSP workers total", flush=True)
+        if cuda_viterbi:
+            print("pYIN Viterbi: CUDA", flush=True)
     pending = []
+
+    def decode_on_device(device, paths):
+        with cupy.cuda.Device(device):
+            return list(decode_many(paths, backend="cuda", output="numpy", workers=1, batch_size=args.decode_batch))
 
     def dispatch():
         opus_paths = [job[0] for _, job in pending if gpu_decode and job[0].suffix.lower() in (".opus", ".ogg")]
         decoded = iter(())
         if opus_paths:
-            decoded = iter(decode_many(opus_paths, backend="cuda", output="numpy", batch_size=args.decode_batch))
+            launches = [decoders.submit(decode_on_device, device, opus_paths[start:start + args.decode_batch])
+                        for device, start in enumerate(range(0, len(opus_paths), args.decode_batch))]
+            decoded = (item for launch in launches for item in launch.result())
         for metadata, job in pending:
             if gpu_decode and job[0].suffix.lower() in (".opus", ".ogg"):
                 path, pcm = next(decoded)
@@ -239,7 +273,8 @@ def prepare_split(args, c):
                 settle(in_flight.popleft())
         pending.clear()
 
-    with manifest.open("a", encoding="utf-8") as accepted_stream, rejects.open("a", encoding="utf-8") as rejected_stream:
+    with (concurrent.futures.ThreadPoolExecutor(devices) if gpu_decode else nullcontext()) as decoders, \
+            manifest.open("a", encoding="utf-8") as accepted_stream, rejects.open("a", encoding="utf-8") as rejected_stream:
         for source_index, source in enumerate(args.inputs):
             for index, row in enumerate(records(source)):
                 record_key = f"{source_index}:{index}"
@@ -276,22 +311,22 @@ def prepare_split(args, c):
                     if compact:
                         entry["audio_path"] = str(audio.resolve())
                     json.dumps(entry, ensure_ascii=False, allow_nan=False)  # Validate before expensive DSP.
-                    job = (audio, c, c.speakers.index(speaker), feature_dir/name, source.suffix == ".csv", compact)
+                    job = (audio, c, c.speakers.index(speaker), feature_dir/name, source.suffix == ".csv", compact, cuda_viterbi)
                 except Exception as error:
                     append(rejected_stream, {"record_key":record_key, "id":str(identifier), "source":str(source), "reason":f"{type(error).__name__}: {error}"})
                     rejected_count += 1
                     continue
                 seen.add(identifier)
                 pending.append(((record_key, identifier, source, entry), job))
-                if not gpu_decode or len(pending) >= args.decode_batch:
+                if not gpu_decode or len(pending) >= devices * args.decode_batch:
                     dispatch()
-                if (accepted_count + rejected_count) % 1000 == 0 and accepted_count + rejected_count:
-                    print(json.dumps({"split":args.split, "accepted":accepted_count, "rejected":rejected_count}), flush=True)
         dispatch()
         while in_flight:
             settle(in_flight.popleft())
     if pool:
         pool.shutdown()
+    if pitch_devices:
+        pitch_devices.close()
     atomic_json(metadata_path, {"identity":identity, "complete":True, "accepted":accepted_count, "rejected":rejected_count})
     print(json.dumps({"accepted":accepted_count, "rejected":rejected_count, "manifest":str(manifest)}))
     if not accepted_count:
