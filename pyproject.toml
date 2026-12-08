@@ -14,6 +14,7 @@ requires-python = ">=3.10"
 dependencies = ["torch>=2.4,<3", "numpy>=1.24,<3", "soundfile>=0.12,<1"]
 
 [project.optional-dependencies]
+wandb = ["wandb>=0.17,<1"]
 # Reference comparisons only (scripts/compare_espeak_pl.py); eSpeak NG is GPL and never shipped.
 espeak = ["espeakng-loader"]
 prepare = ["librosa>=0.10.2,<1", "pyarrow>=15", "huggingface-hub>=0.34,<2"]

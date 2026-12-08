@@ -8,6 +8,8 @@ downloads and no infrastructure management happen here.
 
 import argparse
 from collections import defaultdict
+from contextlib import ExitStack
+import uuid
 import io
 import json
 import math
@@ -326,6 +328,8 @@ def main():
     parser.add_argument("--no-preload", action="store_true", help="Load feature files lazily instead of before the first step")
     parser.add_argument("--avg-every", type=int, default=50, help="Local optimizer steps between weight averages under torchrun")
     parser.add_argument("--no-cache", action="store_true", help="Read training features on demand without retaining them in RAM")
+    parser.add_argument("--wandb", metavar="PROJECT", help="Log training and validation metrics to this W&B project")
+    parser.add_argument("--wandb-name", "--wandb_name", help="Display name of the W&B run")
     args = parser.parse_args()
     if min(args.steps, args.batch_frames, args.max_batch, args.save_every, args.keep_every, args.log_every, args.crops, args.gan_ramp) < 1:
         parser.error("steps, batch limits and intervals must be positive")
@@ -348,13 +352,14 @@ def main():
             args.device = f"cuda:{local_rank}"
         dist.init_process_group("nccl" if cuda else "gloo")
     try:
-        train_run(args, world, rank)
+        with ExitStack() as resources:
+            train_run(args, world, rank, resources)
     finally:
         if world > 1:
             dist.destroy_process_group()
 
 
-def train_run(args, world, rank):
+def train_run(args, world, rank, resources):
     # The budget file is re-read while training so a deliberate extension (or cut) takes effect.
     budget = {"deadline": math.inf, "checked": time.time()}
     if args.deadline_file:
@@ -465,8 +470,27 @@ def train_run(args, world, rank):
         raise ValueError("checkpoint already reached requested total steps")
     if world > 1:
         dist.barrier()
+    run = None
     if rank == 0:
         args.output.mkdir(parents=True, exist_ok=True)
+        if args.wandb:
+            import wandb
+            id_path = args.output / "wandb_id.txt"
+            previous_id = args.resume.parent / "wandb_id.txt" if args.resume else None
+            if previous_id and previous_id.is_file():
+                run_id = previous_id.read_text().strip()
+            else:
+                run_id = uuid.uuid4().hex[:12]
+            run = resources.enter_context(wandb.init(
+                project=args.wandb, name=args.wandb_name or args.output.name, id=run_id,
+                resume="allow", dir=str(args.output.resolve()),
+                config={"model": c.to_dict(), "recipe": recipe, "world_size": world,
+                        "train_utterances": len(pool), "datasets": fingerprints, "target_steps": args.steps}))
+            temp_id = id_path.with_suffix(".tmp")
+            temp_id.write_text(run.id + "\n")
+            temp_id.replace(id_path)
+            run.define_metric("step")
+            run.define_metric("*", step_metric="step")
         (args.output / "config.json").write_text(json.dumps(c.to_dict(), indent=2) + "\n")
         (args.output / "recipe.json").write_text(json.dumps({**recipe, "annotation": train.annotation, "frontend": frontend_fingerprint(),
                                                              "train_utterances": len(pool), "datasets": fingerprints}, indent=2) + "\n")
@@ -551,6 +575,8 @@ def train_run(args, world, rank):
             if rank == 0:
                 with (args.output / "metrics.jsonl").open("a") as stream:
                     stream.write(json.dumps(record) + "\n")
+                if run is not None:
+                    run.log(record)
                 print(json.dumps(record), flush=True)
             window, window_steps, window_start = defaultdict(float), 0, time.monotonic()
         if should_stop:
