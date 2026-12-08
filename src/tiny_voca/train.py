@@ -119,9 +119,9 @@ def crops(fake, real, lengths, size, count):
 
 
 def learning_rate(step, base, warmup, half_life, start=0):
-    """Linear warm-up from ``start`` (0, or the step a run was branched at),
-    then halving every ``half_life`` steps."""
-    return base * min(1.0, (step - start + 1) / max(warmup, 1)) * 0.5 ** (step / half_life)
+    """Linear warm-up from start, with optional exponential decay (0 disables decay)."""
+    warmed = base * min(1.0, (step - start + 1) / max(warmup, 1))
+    return warmed if half_life == 0 else warmed * 0.5 ** (step / half_life)
 
 
 def teacher_probability(step, hold, ramp, final):
@@ -293,7 +293,7 @@ def main():
     parser.add_argument("--max-batch", type=int, default=32)
     parser.add_argument("--learning-rate", type=float, default=3e-4)
     parser.add_argument("--warmup", type=int, default=1000)
-    parser.add_argument("--lr-half-life", type=float, default=100000)
+    parser.add_argument("--lr-half-life", type=float, default=100000, help="Steps per LR halving; 0 keeps the peak LR after warm-up")
     parser.add_argument("--grad-clip", type=float, default=10.0)
     parser.add_argument("--weights", type=json.loads, default={}, help="JSON overrides for the loss weights, e.g. '{\"mel\": 5}'")
     parser.add_argument("--gan-start", type=int, default=8000)
@@ -333,8 +333,8 @@ def main():
     args = parser.parse_args()
     if min(args.steps, args.batch_frames, args.max_batch, args.save_every, args.keep_every, args.log_every, args.crops, args.gan_ramp) < 1:
         parser.error("steps, batch limits and intervals must be positive")
-    if args.max_seconds <= 0 or args.learning_rate <= 0 or args.lr_half_life <= 0 or not 0 <= args.teacher_final <= 1:
-        parser.error("time cap, learning rate and half life must be positive; teacher_final in [0, 1]")
+    if args.max_seconds <= 0 or args.learning_rate <= 0 or args.lr_half_life < 0 or not 0 <= args.teacher_final <= 1:
+        parser.error("time cap and learning rate must be positive; half life must be non-negative; teacher_final in [0, 1]")
     if set(args.weights) - set(WEIGHTS) or min(args.gan_ratio, args.feature_matching, args.gan_scale_max) < 0:
         parser.error(f"--weights may only override {sorted(WEIGHTS)}; GAN settings must be non-negative")
     if args.resume and args.init_from:
