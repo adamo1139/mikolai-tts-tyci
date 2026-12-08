@@ -124,8 +124,10 @@ def learning_rate(step, base, warmup, half_life, start=0):
     return warmed if half_life == 0 else warmed * 0.5 ** (step / half_life)
 
 
-def teacher_probability(step, hold, ramp, final):
+def teacher_probability(step, hold, ramp, final, until=None):
     """1 while the prosody predictor is still poor, then down to ``final``."""
+    if until is not None and step >= until:
+        return 0.0
     return 1.0 if step < hold else max(final, 1.0 - (1.0 - final) * (step - hold) / max(ramp, 1))
 
 
@@ -137,7 +139,7 @@ def optimize_step(system, critics, optimizer, critic_optimizer, batch, step, rec
     for group in critic_optimizer.param_groups:
         group["lr"] = learning_rate(step, recipe["learning_rate"], 1, recipe["lr_half_life"], start)
     optimizer.zero_grad(set_to_none=True)
-    probability = teacher_probability(step, recipe["teacher_hold"], recipe["teacher_ramp"], recipe["teacher_final"])
+    probability = teacher_probability(step, recipe["teacher_hold"], recipe["teacher_ramp"], recipe["teacher_final"], recipe.get("teacher_until"))
     loss, metrics, auxiliary = system.objective(batch, probability, weights)
     if step >= recipe["gan_start"]:
         wave = auxiliary["wave"]
@@ -160,10 +162,13 @@ def optimize_step(system, critics, optimizer, critic_optimizer, batch, step, rec
             reconstruction_gradient = torch.autograd.grad(auxiliary["reconstruction"], wave, retain_graph=True)[0].gather(1, index)
             gan_gradient = torch.autograd.grad(gan, wave, retain_graph=True)[0].gather(1, index)
             ramp = min(1.0, (step - recipe["gan_start"] + 1) / max(recipe["gan_ramp"], 1))
-            scale = (recipe["gan_ratio"] * ramp * reconstruction_gradient.norm() / gan_gradient.norm().clamp_min(1e-12))
+            ratio = recipe["gan_ratio"]
+            if "gan_change_step" in recipe and step >= recipe["gan_change_step"]:
+                ratio = recipe["gan_late_ratio"]
+            scale = (ratio * ramp * reconstruction_gradient.norm() / gan_gradient.norm().clamp_min(1e-12))
             scale = scale.clamp(max=recipe["gan_scale_max"]).detach()
             loss = loss + scale * gan
-            metrics.update(discriminator=d_loss, adversarial=adversarial, feature_matching=matching, gan_scale=scale)
+            metrics.update(discriminator=d_loss, adversarial=adversarial, feature_matching=matching, gan_scale=scale, gan_ratio=scale.new_tensor(ratio))
             loss.backward()
         finally:
             critics.requires_grad_(True)
@@ -298,11 +303,14 @@ def main():
     parser.add_argument("--weights", type=json.loads, default={}, help="JSON overrides for the loss weights, e.g. '{\"mel\": 5}'")
     parser.add_argument("--gan-start", type=int, default=8000)
     parser.add_argument("--gan-ratio", type=float, default=0.7, help="Adversarial gradient as a fraction of the reconstruction gradient at the waveform")
+    parser.add_argument("--gan-change-step", type=int, help="Global completed steps before switching to the late GAN ratio")
+    parser.add_argument("--gan-late-ratio", type=float, help="GAN gradient ratio after --gan-change-step")
     parser.add_argument("--gan-ramp", type=int, default=3000, help="Steps over which the adversarial term fades in while the critics warm up")
     parser.add_argument("--feature-matching", type=float, default=30.0, help="Feature-matching weight inside the adversarial term")
     parser.add_argument("--gan-scale-max", type=float, default=2000.0)
     parser.add_argument("--crop-samples", type=int, default=8192)
     parser.add_argument("--crops", type=int, default=2, help="Discriminator windows per utterance")
+    parser.add_argument("--teacher-until", type=int, help="Disable teacher conditioning after this many completed steps")
     parser.add_argument("--teacher-hold", type=int, default=3000, help="Steps with recorded prosody conditioning only")
     parser.add_argument("--teacher-ramp", type=int, default=7000)
     parser.add_argument("--teacher-final", type=float, default=0.0, help="Share of utterances still conditioned on recorded prosody "
@@ -337,6 +345,12 @@ def main():
         parser.error("time cap and learning rate must be positive; half life must be non-negative; teacher_final in [0, 1]")
     if set(args.weights) - set(WEIGHTS) or min(args.gan_ratio, args.feature_matching, args.gan_scale_max) < 0:
         parser.error(f"--weights may only override {sorted(WEIGHTS)}; GAN settings must be non-negative")
+    if args.teacher_until is not None and args.teacher_until < 0:
+        parser.error("--teacher-until must be non-negative")
+    if (args.gan_change_step is None) != (args.gan_late_ratio is None):
+        parser.error("use --gan-change-step and --gan-late-ratio together")
+    if args.gan_change_step is not None and (args.gan_change_step < args.gan_start or args.gan_late_ratio < 0):
+        parser.error("late GAN phase must start at or after --gan-start and its ratio must be non-negative")
     if args.resume and args.init_from:
         parser.error("--init-from starts a new run; --resume continues one")
 
@@ -404,6 +418,10 @@ def train_run(args, world, rank, resources):
                                                    "gan_start", "gan_ratio", "gan_ramp", "feature_matching", "gan_scale_max",
                                                    "crop_samples", "crops", "teacher_hold", "teacher_ramp", "teacher_final",
                                                    "subset", "validation_size", "seed")}
+    if args.teacher_until is not None:
+        recipe["teacher_until"] = args.teacher_until
+    if args.gan_change_step is not None:
+        recipe.update(gan_change_step=args.gan_change_step, gan_late_ratio=args.gan_late_ratio)
     recipe["voiced_vowel_targets"] = not args.recorded_voicing
     recipe["weights"] = {**WEIGHTS, **{key: float(value) for key, value in args.weights.items()}}
     if world > 1:
@@ -450,6 +468,8 @@ def train_run(args, world, rank, resources):
         # so a checkpoint can be fine-tuned on another annotation run or front end.
         compatible(state, "branched", same_data=not args.new_data)
         step = state["step"]
+        if rank and len(state.get("workers", [])) == world - 1:
+            state.update(torch.load(io.BytesIO(state["workers"][rank - 1]), map_location="cpu", weights_only=True))
         loaded = load_compatible(system, state["system"])
         # Critics that have already been trained are taken over, otherwise a branch
         # in the adversarial phase would hand full-strength gradients from untrained
