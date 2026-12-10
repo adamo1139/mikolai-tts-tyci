@@ -5,7 +5,9 @@ Tokens, stress and durations come ONLY from an annotation manifest written by
 byte encoding from the old front end and is never read here.
 """
 
+from array import array
 import hashlib
+import mmap
 import json
 from pathlib import Path
 import torch
@@ -46,6 +48,27 @@ def continuous_pitch(pitch, voiced, default=0.0, window=5, tolerance=0.45):
     return curve, trusted.float()
 
 
+class IndexedManifest:
+    """Read immutable JSONL records on demand; share file pages across GPU ranks."""
+    def __init__(self, path):
+        self.offsets = array("Q")
+        with path.open("rb") as stream:
+            self.data = mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) if path.stat().st_size else None
+            offset = 0
+            for line in stream:
+                if line.strip():
+                    self.offsets.append(offset)
+                offset += len(line)
+
+    def __len__(self):
+        return len(self.offsets)
+
+    def __getitem__(self, index):
+        start = self.offsets[index]
+        end = self.data.find(b"\n", start)
+        return json.loads(self.data[start:end if end >= 0 else len(self.data)])
+
+
 class AnnotatedDataset:
     def __init__(self, manifest, config, acoustic_root=None, cache=True, voiced_vowels=False):
         self.manifest = Path(manifest)
@@ -57,14 +80,25 @@ class AnnotatedDataset:
             raise ValueError("annotation run is incomplete; finish it with --resume before training")
         self.annotation = metadata["fingerprint"]
         self.root = Path(acoustic_root or metadata["acoustic_root"])
-        self.fingerprint = hashlib.sha256(self.manifest.read_bytes()).hexdigest()
+        from .journal import file_hash
+        self.fingerprint = file_hash(self.manifest)
         # Physical LF-delimited records: Unicode separators inside text are data.
-        self.rows = [json.loads(line) for line in self.manifest.read_text(encoding="utf-8").split("\n") if line.strip()]
+        if cache:
+            with self.manifest.open("rb") as stream:
+                self.rows = [json.loads(line) for line in stream if line.strip()]
+        else:
+            self.rows = IndexedManifest(self.manifest)
         self.config = config
         if not self.rows:
             raise ValueError("empty dataset")
         frontend = frontend_fingerprint()
+        ids = set()
+        self.lengths = []
         for row in self.rows:
+            if row["id"] in ids:
+                raise ValueError("duplicate IDs in manifest")
+            ids.add(row["id"])
+            self.lengths.append(row["frames"])
             if "durations" not in row or row.get("frontend") != frontend:
                 raise ValueError("tokens were produced by a different front end; re-run annotation")
             if row.get("acoustic") != config.acoustic_fingerprint:
@@ -81,10 +115,6 @@ class AnnotatedDataset:
                 raise ValueError(f"utterance exceeds model limits: {row['id']}")
             if max(row["tokens"]) >= config.vocab_size or min(row["tokens"]) < 1 or row["speaker"] not in config.speakers:
                 raise ValueError(f"invalid token or speaker: {row['id']}")
-        ids = [r["id"] for r in self.rows]
-        if len(ids) != len(set(ids)):
-            raise ValueError("duplicate IDs in manifest")
-        self.lengths = [r["frames"] for r in self.rows]
         self._cache = {} if cache else None
         self.voiced_vowels = voiced_vowels
 
