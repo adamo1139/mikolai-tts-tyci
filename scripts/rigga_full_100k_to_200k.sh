@@ -64,5 +64,5 @@ torchrun --standalone --nproc_per_node=8 --log-dir "$setup/torchrun" --tee 3 \
   --output "$out" --device cuda --no-cache --avg-every 50 \
   --batch-frames 4500 --max-batch 16 --learning-rate 0.0003 --warmup 1 --lr-half-life 0 \
   --teacher-hold 0 --teacher-ramp 1 --teacher-final 0 --gan-start 8000 --gan-ramp 3000 --gan-ratio 6 \
-  --steps 200000 --max-seconds 604800 --log-every 10 --save-every 1000 --keep-every 3000 \
+  --steps 200000 --max-seconds 604800 --log-every 50 --save-every 1000 --keep-every 3000 \
   --wandb mikolai --wandb-name tyci-full-100k-200k

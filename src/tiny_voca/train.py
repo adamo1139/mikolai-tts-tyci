@@ -353,7 +353,7 @@ def main():
     parser.add_argument("--validation-size", type=int, default=32)
     parser.add_argument("--save-every", type=int, default=1000)
     parser.add_argument("--keep-every", type=int, default=10000, help="Keep a numbered checkpoint at this interval and at the GAN boundary")
-    parser.add_argument("--log-every", type=int, default=10)
+    parser.add_argument("--log-every", type=int, default=50)
     parser.add_argument("--seed", type=int, default=20261113)
     parser.add_argument("--max-seconds", type=float, default=3600, help="Wall-time cap per invocation; save and exit at a step boundary")
     parser.add_argument("--deadline-file", type=Path, help="Budget JSON with an absolute 'deadline'; training saves and exits before it")
@@ -623,6 +623,7 @@ def train_run(args, world, rank, resources):
 
     if loader:
         fill_queue(step)
+    stop_requested = False
     while step < args.steps:
         paused = thermostat()                       # cooling time counts neither as training time nor in the speed figures
         start += paused
@@ -645,20 +646,25 @@ def train_run(args, world, rank, resources):
             window[key] += value
         window_steps += 1
         elapsed = time.monotonic() - start
-        should_stop = (elapsed >= args.max_seconds or step == args.steps or time.time() >= deadline()
-                       or (args.stop_file is not None and args.stop_file.exists()))
-        if world > 1:
-            stop = torch.tensor(int(should_stop), device=args.device)
+        stop_requested = (stop_requested or elapsed >= args.max_seconds or step == args.steps or time.time() >= deadline()
+                          or (args.stop_file is not None and args.stop_file.exists()))
+        retain = step == args.gan_start or step % args.keep_every == 0
+        scheduled_save = step % args.save_every == 0 or retain
+        sample_due = bool(args.wandb) and step % 1000 == 0
+        log_due = step % args.log_every == 0 or sample_due
+        # All ranks enter on the same global steps. Latch local stop requests until then.
+        sync_due = step % args.avg_every == 0 or log_due or scheduled_save or step == args.steps
+        should_stop = stop_requested if world == 1 else False
+        if world > 1 and sync_due:
+            stop = torch.tensor(int(stop_requested), device=args.device)
             dist.all_reduce(stop, op=dist.ReduceOp.MAX)
             should_stop = bool(stop.item())
-        retain = step == args.gan_start or step % args.keep_every == 0
-        save = step % args.save_every == 0 or should_stop or retain
+        save = scheduled_save or should_stop
         if world > 1 and (step % args.avg_every == 0 or save):
             average_parameters(system, world)
             if step > args.gan_start:
                 average_parameters(critics, world)
-        sample_due = bool(args.wandb) and step % 1000 == 0
-        if step % args.log_every == 0 or save or sample_due:
+        if log_due or save:
             if str(args.device).startswith("cuda"):
                 torch.cuda.synchronize()
             seconds = time.monotonic() - window_start
