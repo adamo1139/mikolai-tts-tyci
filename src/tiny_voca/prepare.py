@@ -25,7 +25,7 @@ import time
 from pathlib import Path
 import numpy as np
 from unittest.mock import patch
-from .audio import read_wave, convert_wave
+from .audio import read_wave, convert_wave, decode_opus
 from .config import Config
 from .journal import append, atomic_json, file_hash, json_safe, recover
 
@@ -254,7 +254,6 @@ def prepare_split(args, c):
     gpu_decode = getattr(args, "opus_cuda", False)
     if gpu_decode:
         import cupy
-        from opus_gpu import decode_many
         if not compact or args.decode_batch < 1:
             raise ValueError("--opus-cuda requires --compact and a positive --decode-batch")
         visible = cupy.cuda.runtime.getDeviceCount()
@@ -265,32 +264,11 @@ def prepare_split(args, c):
             print("pYIN Viterbi: CUDA", flush=True)
     pending = []
 
-    def decode_on_device(device, paths):
-        with cupy.cuda.Device(device):
-            remaining = paths
-            fallback = set()
-            while remaining:
-                try:
-                    decoded = dict(decode_many(remaining, backend="cuda", output="numpy",
-                                               workers=1, batch_size=args.decode_batch))
-                    break
-                except ValueError as error:
-                    # read_stream prefixes parser errors with the offending path.
-                    bad = next((p for p in remaining if str(error).startswith(f"{p}: ")), None)
-                    if bad is None:
-                        raise
-                    print(f"Opus CUDA: {error}; retrying this clip with soundfile", flush=True)
-                    fallback.add(bad)
-                    remaining = [p for p in remaining if p != bad]
-            else:
-                decoded = {}
-            return [(p, None if p in fallback else decoded[p]) for p in paths]
-
     def dispatch():
         opus_paths = [job[0] for _, job in pending if gpu_decode and job[0].suffix.lower() in (".opus", ".ogg")]
         decoded = iter(())
         if opus_paths:
-            launches = [decoders.submit(decode_on_device, device, opus_paths[start:start + args.decode_batch])
+            launches = [decoders.submit(decode_opus, device, opus_paths[start:start + args.decode_batch], args.decode_batch)
                         for device, start in enumerate(range(0, len(opus_paths), args.decode_batch))]
             decoded = (item for launch in launches for item in launch.result())
         for metadata, job in pending:

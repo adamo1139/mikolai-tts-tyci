@@ -24,3 +24,27 @@ def convert_wave(wave, sr, config):
     # Match the bounded PCM signal used by the source corpus (Opus may overshoot).
     wave = np.clip(wave, -1.0, 1.0)
     return wave
+
+
+def decode_opus(device, paths, batch_size):
+    import cupy
+    from opus_gpu import decode_many
+    with cupy.cuda.Device(device):
+        remaining = paths
+        fallback = set()
+        while remaining:
+            try:
+                decoded = dict(decode_many(remaining, backend="cuda", output="numpy",
+                                           workers=1, batch_size=batch_size))
+                break
+            except ValueError as error:
+                # read_stream prefixes parser errors with the offending path.
+                bad = next((p for p in remaining if str(error).startswith(f"{p}: ")), None)
+                if bad is None:
+                    raise
+                print(f"Opus CUDA: {error}; retrying this clip with soundfile", flush=True)
+                fallback.add(bad)
+                remaining = [p for p in remaining if p != bad]
+        else:
+            decoded = {}
+        return [(p, None if p in fallback else decoded[p]) for p in paths]

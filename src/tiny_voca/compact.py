@@ -5,7 +5,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from .audio import read_wave
+from .audio import read_wave, convert_wave
 
 
 def load_prosody(path):
@@ -14,10 +14,12 @@ def load_prosody(path):
     return torch.load(path, map_location="cpu", weights_only=True)["prosody"]
 
 
-def load_features(path, row, config):
+def load_features(path, row, config, pcm=None):
     if path.suffix != ".npy":
         return torch.load(path, map_location="cpu", weights_only=True)
-    wave = torch.from_numpy(read_wave(row["audio_path"], config))
+    samples = (read_wave(row["audio_path"], config) if pcm is None else
+               convert_wave(pcm.astype(np.float32) / 32768, 48000, config))
+    wave = torch.from_numpy(samples)
     padding = row["frames"] * config.hop - wave.numel()
     if not 0 <= padding < config.hop:
         raise ValueError(f"source audio length changed: {row['audio_path']}")

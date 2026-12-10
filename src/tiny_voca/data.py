@@ -60,13 +60,18 @@ class PreparedClipCache:
         self.used = self.hits = self.requests = 0
 
     def __getitem__(self, index):
+        item = self.lookup(index)
+        return self.store(index, self.dataset[index]) if item is None else item
+
+    def lookup(self, index):
         with self.lock:
             self.requests += 1
             if index in self.entries:
                 self.hits += 1
                 self.entries.move_to_end(index)
                 return self.entries[index][0]
-        item = self.dataset[index]
+
+    def store(self, index, item):
         size = sum(t.untyped_storage().nbytes() for t in item.values() if torch.is_tensor(t))
         with self.lock:
             if size <= self.budget and index not in self.entries:
@@ -165,11 +170,14 @@ class AnnotatedDataset:
     def __getitem__(self, index):
         if self._cache is not None and index in self._cache:
             return self._cache[index]
+        return self.prepare_item(index)
+
+    def prepare_item(self, index, pcm=None):
         row, c = self.rows[index], self.config
         path = (self.root / row["path"]).resolve()
         if not path.is_relative_to(self.root.resolve()):
             raise ValueError("feature file escapes the acoustic root")
-        stored = load_features(path, row, c)
+        stored = load_features(path, row, c, pcm)
         t = row["frames"]
         if ("mel" in stored and stored["mel"].shape != (t, c.n_mels)) or stored["prosody"].shape != (t, 3) or stored["wave"].shape != (t * c.hop,):
             raise ValueError(f"feature dimensions differ from the manifest: {path.name}")

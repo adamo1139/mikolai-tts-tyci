@@ -33,6 +33,33 @@ WEIGHTS = {"duration": 1.0, "pause": 1.0, "pitch": 2.0, "pitch_spread": 2.0, "vo
 SEMITONES = 12 / math.log(2)
 
 
+def prepare_opus_batches(train, batches, workers, cache, device):
+    from .audio import decode_opus
+
+    ready, missing, paths = {}, [], {}
+    for index in dict.fromkeys(i for batch in batches for i in batch):
+        item = cache.lookup(index) if cache is not None else None
+        if item is None:
+            missing.append(index)
+            row = train.rows[index]
+            if row["path"].endswith(".npy"):
+                path = Path(row["audio_path"])
+                if path.suffix.lower() in (".ogg", ".opus"):
+                    paths[index] = path
+        else:
+            ready[index] = item
+    unique_paths = list(dict.fromkeys(paths.values()))
+    decoded = dict(decode_opus(device, unique_paths, 256)) if unique_paths else {}
+
+    def prepare(index):
+        pcm = decoded[paths[index]] if index in paths else None
+        item = train.prepare_item(index, pcm)
+        return cache.store(index, item) if cache is not None else item
+
+    ready.update(zip(missing, workers.map(prepare, missing)))
+    return [[ready[i] for i in batch] for batch in batches]
+
+
 def masked_std(value, mask):
     """Standard deviation per row over the masked positions, [B]."""
     count = mask.sum(1).clamp_min(1)
@@ -336,6 +363,7 @@ def main():
                         "without marking vowel frames voiced")
     parser.add_argument("--no-preload", action="store_true", help="Load feature files lazily instead of before the first step")
     parser.add_argument("--avg-every", type=int, default=50, help="Local optimizer steps between weight averages under torchrun")
+    parser.add_argument("--opus-cuda", action="store_true", help="Decode compact training Opus in the per-rank prefetch queue")
     parser.add_argument("--prefetch-batches", type=int, default=1, help="Prepared batches ahead per rank")
     parser.add_argument("--clip-cache-mib", type=int, default=0, help="Bounded prepared clip cache per rank with --no-cache")
     parser.add_argument("--loader-workers", type=int, default=0,
@@ -356,6 +384,8 @@ def main():
         parser.error("use --gan-change-step and --gan-late-ratio together")
     if args.gan_change_step is not None and (args.gan_change_step < args.gan_start or args.gan_late_ratio < 0):
         parser.error("late GAN phase must start at or after --gan-start and its ratio must be non-negative")
+    if args.opus_cuda and (not args.no_cache or not args.loader_workers or torch.device(args.device).type != "cuda"):
+        parser.error("--opus-cuda needs CUDA, --no-cache and positive --loader-workers")
     if args.prefetch_batches < 1 or (args.prefetch_batches > 1 and not args.loader_workers):
         parser.error("prefetch depth must be positive and requires loader workers above one batch")
     if args.clip_cache_mib < 0 or (args.clip_cache_mib and not args.no_cache):
@@ -563,24 +593,39 @@ def train_run(args, world, rank, resources):
     clip_cache = PreparedClipCache(train, args.clip_cache_mib * 2**20) if args.clip_cache_mib else None
     samples = train if clip_cache is None else clip_cache
 
-    def queue_batch():
-        futures = [loader.submit(samples.__getitem__, pool[i]) for i in sampler.next()]
-        return futures, sampler.state()
-
+    decoder = resources.enter_context(ThreadPoolExecutor(1)) if args.opus_cuda else None
+    device_index = torch.cuda.current_device() if decoder else None
+    group_size = max(1, args.prefetch_batches // 2) if decoder else 1
     pending = deque()
+
+    def fill_queue(consumed_step):
+        target = min(args.prefetch_batches, args.steps - consumed_step)
+        while len(pending) < target:
+            count = min(group_size, target - len(pending))
+            if pending and count < group_size:
+                break
+            batches, states = [], []
+            for _ in range(count):
+                batches.append([pool[i] for i in sampler.next()])
+                states.append(sampler.state())
+            if decoder:
+                group = decoder.submit(prepare_opus_batches, train, batches, loader, clip_cache, device_index)
+                pending.extend((group, i, state) for i, state in enumerate(states))
+            else:
+                futures = [loader.submit(samples.__getitem__, i) for i in batches[0]]
+                pending.append((futures, None, states[0]))
+
     if loader:
-        for _ in range(min(args.prefetch_batches, args.steps - step)):
-            pending.append(queue_batch())
+        fill_queue(step)
     while step < args.steps:
         paused = thermostat()                       # cooling time counts neither as training time nor in the speed figures
         start += paused
         window_start += paused
         wait_start = time.monotonic()
         if loader:
-            futures, committed_sampler = pending.popleft()
-            items = [future.result() for future in futures]
-            if step + 1 + len(pending) < args.steps:
-                pending.append(queue_batch())
+            job, position, committed_sampler = pending.popleft()
+            items = job.result()[position] if decoder else [future.result() for future in job]
+            fill_queue(step + 1)
         else:
             items = [samples[pool[i]] for i in sampler.next()]
         data_wait = time.monotonic() - wait_start
