@@ -20,7 +20,8 @@ import argparse
 from collections import Counter, defaultdict
 import concurrent.futures
 import multiprocessing
-from itertools import islice
+from functools import partial
+from itertools import islice, chain
 import hashlib
 import json
 from pathlib import Path
@@ -149,29 +150,48 @@ def quantiles(values):
     return {str(q): round(float(np.percentile(values, q)), 4) for q in (0, 1, 5, 25, 50, 75, 95, 99, 100)}
 
 
-def _start_alignment_worker(devices):
-    global _worker_recognizer
+def _start_alignment_worker(devices, cpu_workers):
+    global _worker_recognizer, _cpu_pool
+    _cpu_pool = concurrent.futures.ThreadPoolExecutor(cpu_workers)
     device = devices.get()
     torch.set_num_threads(1)
     torch.cuda.set_device(device)
     _worker_recognizer = PhoneRecognizer(f"cuda:{device}")
 
 
-def _align_record(job, recognizer=None):
+def _load_alignment(job):
     row, phonemes, features, config, settings = job
     item = load_features(features / row["path"], row, config)
-    voiced = item["prosody"][:, 1].numpy()
+    wave = item["wave"].numpy()
+    return job, wave, item["prosody"][:, 1].numpy(), PhoneRecognizer.prepare_audio(wave, config.sample_rate)
+
+
+def _finish_alignment(recognizer, inputs):
+    (job, wave, voiced, _), emissions = inputs
+    row, phonemes, _, config, settings = job
     try:
         if len(voiced) != row["frames"]:
             raise ValueError("frame count differs from the manifest")
-        durations, qc = align_utterance(recognizer or _worker_recognizer, phonemes, item["wave"].numpy(),
-                                        voiced, config, settings)
+        durations, qc = align_utterance(recognizer, phonemes, wave, voiced, config, settings, emissions)
         record = {"id": row["id"], "ok": True, "durations": durations, "qc": qc}
     except (ValueError, RuntimeError) as error:
         if "cuda" in str(error).lower():
             raise
         record = {"id": row["id"], "ok": False, "reason": f"{type(error).__name__}: {error}"}
     return record, voiced > 0.5
+
+
+def _alignment_batch(jobs, recognizer=None, cpu_pool=None):
+    if recognizer is None:
+        recognizer, cpu_pool = _worker_recognizer, _cpu_pool
+    prepared = list(cpu_pool.map(_load_alignment, jobs))
+    emissions = recognizer.batch_log_probs([record[3] for record in prepared])
+    return list(cpu_pool.map(partial(_finish_alignment, recognizer), zip(prepared, emissions)))
+
+
+def _batches(iterator, size):
+    while batch := list(islice(iterator, size)):
+        yield batch
 
 
 def main():
@@ -182,6 +202,8 @@ def main():
     parser.add_argument("--config", type=Path)
     parser.add_argument("--device", default="cuda")
     parser.add_argument("--phoneme-workers", type=int, default=4)
+    parser.add_argument("--align-batch", type=int, default=1, help="Recordings per recognizer forward on each device")
+    parser.add_argument("--align-cpu-workers", type=int, default=1, help="CPU loading and alignment threads per device")
     parser.add_argument("--align-gpus", type=int, default=1, help="Independent alignment processes, one per visible GPU")
     parser.add_argument("--splits", nargs="+", default=list(SPLITS), choices=SPLITS)
     parser.add_argument("--limit", type=int, help="Annotate only the first N rows per split (smoke test; never complete)")
@@ -211,7 +233,7 @@ def main():
     rows = {split: load_acoustic_rows(args.features, split, config) for split in args.splits}
     if args.limit:
         rows = {split: value[:args.limit] for split, value in rows.items()}
-    if args.phoneme_workers < 1 or args.align_gpus < 1:
+    if min(args.phoneme_workers, args.align_gpus, args.align_batch, args.align_cpu_workers) < 1:
         parser.error("worker and GPU counts must be positive")
     if args.align_gpus > 1:
         if args.device != "cuda" or torch.cuda.device_count() < args.align_gpus:
@@ -251,13 +273,16 @@ def main():
     raw = {}
     voicing = {}
     pool = None
+    cpu_pool = None
     if args.align_gpus > 1:
         ctx = multiprocessing.get_context("spawn")
         devices = ctx.Queue()
         for device in range(args.align_gpus):
             devices.put(device)
         pool = concurrent.futures.ProcessPoolExecutor(args.align_gpus, mp_context=ctx,
-                                                      initializer=_start_alignment_worker, initargs=(devices,))
+                                                      initializer=_start_alignment_worker, initargs=(devices, args.align_cpu_workers))
+    else:
+        cpu_pool = concurrent.futures.ThreadPoolExecutor(args.align_cpu_workers)
     try:
         for split in args.splits:
             journal = args.output / "raw" / (split + ".jsonl")
@@ -266,8 +291,10 @@ def main():
             log(f"aligning {split}: {len(pending)} pending, {len(done)} done")
             with journal.open("a", encoding="utf-8") as stream:
                 jobs = ((r, phonemes[r["text_hash"]], args.features, config, settings) for r in pending)
-                results = (_parallel_map(pool, _align_record, jobs, args.align_gpus) if pool else
-                           (_align_record(job, recognizer) for job in jobs))
+                batches = _batches(jobs, args.align_batch)
+                batch_results = (_parallel_map(pool, _alignment_batch, batches, args.align_gpus) if pool else
+                                 (_alignment_batch(batch, recognizer, cpu_pool) for batch in batches))
+                results = chain.from_iterable(batch_results)
                 for count, (record, voiced) in enumerate(results, 1):
                     voicing[record["id"]] = voiced
                     append(stream, record, sync=count % 200 == 0 or count == len(pending))
@@ -279,6 +306,8 @@ def main():
         if pool:
             pool.shutdown(cancel_futures=True)
             devices.close()
+        if cpu_pool:
+            cpu_pool.shutdown()
     del recognizer
     if args.device.startswith("cuda"):
         torch.cuda.empty_cache()

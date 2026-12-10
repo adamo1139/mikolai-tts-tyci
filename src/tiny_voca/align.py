@@ -280,25 +280,43 @@ class PhoneRecognizer:
     def label(self, symbol):
         return int(self.vocabulary[ALIGNER_LABEL_FALLBACK.get(symbol, symbol)])
 
-    def log_probs(self, wave, sample_rate):
+    @staticmethod
+    def prepare_audio(wave, sample_rate):
         from scipy.signal import resample_poly
-        torch = self.torch
         factor = math.gcd(sample_rate, ALIGNER_RATE)
         audio = resample_poly(np.asarray(wave, dtype=np.float64), ALIGNER_RATE // factor, sample_rate // factor)
         audio = (audio - audio.mean()) / np.sqrt(audio.var() + 1e-7)
+        return audio.astype(np.float32)
+
+    def batch_log_probs(self, audio):
+        torch = self.torch
         with torch.inference_mode():
-            values = torch.from_numpy(audio.astype(np.float32))[None].to(self.device, self.model.dtype)
-            return self.model(values).logits[0].float().log_softmax(-1).cpu().numpy()
+            tensors = [torch.from_numpy(row) for row in audio]
+            values = torch.nn.utils.rnn.pad_sequence(tensors, batch_first=True).to(self.device, self.model.dtype)
+            if len(audio) == 1:
+                return [self.model(values).logits[0].float().log_softmax(-1).cpu().numpy()]
+            if self.model.config.feat_extract_norm != "layer":
+                # Temporal group normalization depends on the unpadded input length.
+                return [self.batch_log_probs([row])[0] for row in audio]
+            lengths = torch.tensor([len(row) for row in audio], device=self.device)
+            mask = torch.arange(values.size(1), device=self.device)[None] < lengths[:, None]
+            logits = self.model(values, attention_mask=mask.long()).logits.float().log_softmax(-1).cpu()
+            sizes = self.model._get_feat_extract_output_lengths(lengths).tolist()
+            return [row[:size].numpy() for row, size in zip(logits, sizes)]
+
+    def log_probs(self, wave, sample_rate):
+        return self.batch_log_probs([self.prepare_audio(wave, sample_rate)])[0]
 
 
-def align_utterance(recognizer, phonemized, wave, voiced, config, settings):
+def align_utterance(recognizer, phonemized, wave, voiced, config, settings, log_probs=None):
     """Return ``(durations, qc)`` for one recording or raise ``ValueError``."""
     symbols = phonemized.symbols
     frames = len(wave) // config.hop
     if len(wave) != frames * config.hop or len(voiced) != frames:
         raise ValueError("waveform length must be frames * hop")
     labels = [recognizer.label(s) for s in symbols if s in PHONE_SET or s == UNK]
-    log_probs = recognizer.log_probs(wave, config.sample_rate)
+    if log_probs is None:
+        log_probs = recognizer.log_probs(wave, config.sample_rate)
     spans = token_spans(log_probs, labels, recognizer.blank)
     level = frame_energy_db(wave, config.hop, settings.energy_window)
     silent, threshold = silence_mask(level, settings)
