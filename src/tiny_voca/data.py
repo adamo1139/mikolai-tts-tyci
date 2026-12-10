@@ -6,6 +6,8 @@ byte encoding from the old front end and is never read here.
 """
 
 from array import array
+from collections import OrderedDict
+from threading import Lock
 import hashlib
 import mmap
 import json
@@ -46,6 +48,38 @@ def continuous_pitch(pitch, voiced, default=0.0, window=5, tolerance=0.45):
     weight = ((position - a).float() / span).clamp(0, 1)
     curve = pitch[a] * (1 - weight) + pitch[b] * weight
     return curve, trusted.float()
+
+
+class PreparedClipCache:
+    """Bound retained CPU tensor storage per rank; concurrent misses may decode in parallel."""
+    def __init__(self, dataset, budget):
+        self.dataset = dataset
+        self.budget = budget
+        self.entries = OrderedDict()
+        self.lock = Lock()
+        self.used = self.hits = self.requests = 0
+
+    def __getitem__(self, index):
+        with self.lock:
+            self.requests += 1
+            if index in self.entries:
+                self.hits += 1
+                self.entries.move_to_end(index)
+                return self.entries[index][0]
+        item = self.dataset[index]
+        size = sum(t.untyped_storage().nbytes() for t in item.values() if torch.is_tensor(t))
+        with self.lock:
+            if size <= self.budget and index not in self.entries:
+                while self.used + size > self.budget:
+                    _, (_, removed) = self.entries.popitem(last=False)
+                    self.used -= removed
+                self.entries[index] = item, size
+                self.used += size
+        return item
+
+    def stats(self):
+        with self.lock:
+            return self.hits / max(1, self.requests), self.used / 2**30
 
 
 class IndexedManifest:
