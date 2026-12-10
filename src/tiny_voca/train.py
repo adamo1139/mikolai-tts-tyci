@@ -176,15 +176,21 @@ def optimize_step(system, critics, optimizer, critic_optimizer, batch, step, rec
         wave = auxiliary["wave"]
         fake, real, index = crops(wave, batch["wave"], batch["frame_lengths"] * system.model.config.hop, recipe["crop_samples"], recipe["crops"])
         critic_optimizer.zero_grad(set_to_none=True)
-        d_loss = discriminator_loss(critics(real), critics(fake.detach()))
+        real_inputs = critics.prepare_inputs(real)
+        fake_inputs = critics.prepare_inputs(fake)
+        # Input transforms are weight-independent. Keep the fake STFT graph for G only.
+        with nn.utils.parametrize.cached():
+            d_loss = discriminator_loss(critics.evaluate(real_inputs),
+                                        critics.evaluate([x.detach() for x in fake_inputs]))
         d_loss.backward()
         nn.utils.clip_grad_norm_(critics.parameters(), 10, error_if_nonfinite=True)
         critic_optimizer.step()
         critics.requires_grad_(False)
         try:
-            with torch.no_grad():
-                real_features = critics(real)
-            adversarial, matching = generator_gan_loss(real_features, critics(fake))
+            with nn.utils.parametrize.cached():
+                with torch.no_grad():
+                    real_features = critics.evaluate(real_inputs, features_only=True)
+                adversarial, matching = generator_gan_loss(real_features, critics.evaluate(fake_inputs))
             gan = adversarial + recipe["feature_matching"] * matching
             # Fixed weights cannot balance these terms: measured at the waveform, the
             # adversarial gradient was under 1% of the spectral one, i.e. switched off.

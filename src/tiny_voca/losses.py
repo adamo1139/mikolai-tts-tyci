@@ -78,14 +78,19 @@ class PeriodDiscriminator(nn.Module):
         self.layers = nn.ModuleList(weight_norm(nn.Conv2d(a, b, (5, 1), (3, 1), (2, 0))) for a, b in zip(channels[:-1], channels[1:]))
         self.output = weight_norm(nn.Conv2d(channels[-1], 1, (3, 1), padding=(1, 0)))
 
-    def forward(self, wave):
+    def prepare_input(self, wave):
         wave = F.pad(wave, (0, (-wave.shape[-1]) % self.period))
-        x = wave.reshape(wave.shape[0], 1, -1, self.period)
+        return wave.reshape(wave.shape[0], 1, -1, self.period)
+
+    def forward(self, wave):
+        return self.evaluate(self.prepare_input(wave))
+
+    def evaluate(self, x, features_only=False):
         features = []
         for layer in self.layers:
             x = F.leaky_relu(layer(x), 0.1)
             features.append(x)
-        return self.output(x), features
+        return (None if features_only else self.output(x)), features
 
 
 class SpectrogramDiscriminator(nn.Module):
@@ -102,13 +107,18 @@ class SpectrogramDiscriminator(nn.Module):
         ])
         self.output = weight_norm(nn.Conv2d(channels, 1, (3, 3), padding=(1, 1)))
 
+    def prepare_input(self, wave):
+        return magnitude(wave, self.fft, self.hop, self.window).transpose(1, 2)[:, None]   # [B,1,frames,bins]
+
     def forward(self, wave):
-        x = magnitude(wave, self.fft, self.hop, self.window).transpose(1, 2)[:, None]   # [B,1,frames,bins]
+        return self.evaluate(self.prepare_input(wave))
+
+    def evaluate(self, x, features_only=False):
         features = []
         for layer in self.layers:
             x = F.leaky_relu(layer(x), 0.1)
             features.append(x)
-        return self.output(x), features
+        return (None if features_only else self.output(x)), features
 
 
 class Discriminators(nn.Module):
@@ -121,10 +131,16 @@ class Discriminators(nn.Module):
                                       + [SpectrogramDiscriminator(fft, hop) for fft, hop in resolutions])
 
     def forward(self, wave):
+        return self.evaluate(self.prepare_inputs(wave))
+
+    def prepare_inputs(self, wave):
+        return [network.prepare_input(wave) for network in self.networks]
+
+    def evaluate(self, inputs, features_only=False):
         if self.bf16:
             with torch.autocast("cuda", dtype=torch.bfloat16):
-                return [network(wave) for network in self.networks]
-        return [network(wave) for network in self.networks]
+                return [net.evaluate(x, features_only) for net, x in zip(self.networks, inputs)]
+        return [net.evaluate(x, features_only) for net, x in zip(self.networks, inputs)]
 
 
 def discriminator_loss(real, fake):
