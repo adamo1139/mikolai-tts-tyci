@@ -373,6 +373,8 @@ def main():
                         "without marking vowel frames voiced")
     parser.add_argument("--no-preload", action="store_true", help="Load feature files lazily instead of before the first step")
     parser.add_argument("--avg-every", type=int, default=50, help="Local optimizer steps between weight averages under torchrun")
+    parser.add_argument("--profile-steps", type=int, default=0,
+                        help="After 10 warmup steps, profile this many local steps per rank and write operator timings")
     parser.add_argument("--critic-bf16", action="store_true", help="Run CUDA discriminator convolutions in bfloat16")
     parser.add_argument("--opus-cuda", action="store_true", help="Decode compact training Opus in the per-rank prefetch queue")
     parser.add_argument("--prefetch-batches", type=int, default=1, help="Prepared batches ahead per rank")
@@ -630,11 +632,19 @@ def train_run(args, world, rank, resources):
 
     if loader:
         fill_queue(step)
+    profile_start = step + 10
+    profiler = None
     stop_requested = False
     while step < args.steps:
         paused = thermostat()                       # cooling time counts neither as training time nor in the speed figures
         start += paused
         window_start += paused
+        if args.profile_steps > 0 and step == profile_start:
+            activities = [torch.profiler.ProfilerActivity.CPU]
+            if torch.device(args.device).type == "cuda":
+                activities.append(torch.profiler.ProfilerActivity.CUDA)
+            profiler = torch.profiler.profile(activities=activities)
+            profiler.start()
         wait_start = time.monotonic()
         if loader:
             job, position, committed_sampler = pending.popleft()
@@ -644,7 +654,11 @@ def train_run(args, world, rank, resources):
             items = [samples[pool[i]] for i in sampler.next()]
         data_wait = time.monotonic() - wait_start
         batch = collate(items, args.device)
+        compute_start = time.monotonic()
         metrics = optimize_step(system, critics, optimizer, critic_optimizer, batch, step, recipe)
+        if args.profile_steps:
+            metrics["profile_collate_host_seconds"] = compute_start - wait_start - data_wait
+            metrics["profile_optimize_seconds"] = time.monotonic() - compute_start
         metrics["data_wait_seconds"] = data_wait
         if clip_cache is not None:
             metrics["clip_cache_hit_fraction"], metrics["clip_cache_gib"] = clip_cache.stats()
@@ -662,6 +676,7 @@ def train_run(args, world, rank, resources):
         # All ranks enter on the same global steps. Latch local stop requests until then.
         sync_due = step % args.avg_every == 0 or log_due or scheduled_save or step == args.steps
         should_stop = stop_requested if world == 1 else False
+        sync_start = time.monotonic() if args.profile_steps and sync_due else None
         if world > 1 and sync_due:
             stop = torch.tensor(int(stop_requested), device=args.device)
             dist.all_reduce(stop, op=dist.ReduceOp.MAX)
@@ -671,10 +686,26 @@ def train_run(args, world, rank, resources):
             average_parameters(system, world)
             if step > args.gan_start:
                 average_parameters(critics, world)
+        if profiler is not None and (step >= profile_start + args.profile_steps or should_stop):
+            profiler.stop()
+            timings = profiler.key_averages()
+            report = timings.table(sort_by="self_cpu_time_total", row_limit=20)
+            if torch.device(args.device).type == "cuda":
+                report += "\n" + timings.table(sort_by="self_cuda_time_total", row_limit=20)
+            path = args.output / f"profile-step-{step}-rank-{rank}.txt"
+            path.write_text(report)
+            profiler = None
         if log_due or save:
             if str(args.device).startswith("cuda"):
                 torch.cuda.synchronize()
-            seconds = time.monotonic() - window_start
+            now = time.monotonic()
+            seconds = now - window_start
+            if args.profile_steps and step <= profile_start + args.profile_steps + 5 * args.log_every:
+                profile_record = dict(step=step, rank=rank, steps=window_steps, seconds=seconds,
+                                      loader=window["data_wait_seconds"], collate_host=window["profile_collate_host_seconds"],
+                                      optimize=window["profile_optimize_seconds"], last_sync=now-sync_start)
+                with (args.output / f"profile-rank-{rank}.jsonl").open("a") as stream:
+                    stream.write(json.dumps(profile_record) + "\n")
             record = {key: (value if key in ("frames", "utterances") else value / window_steps) for key, value in window.items()}
             record.update(step=step, elapsed_seconds=elapsed, steps_per_second=window_steps / max(seconds, 1e-9),
                           audio_seconds_per_second=window["frames"] * c.hop / c.sample_rate / max(seconds, 1e-9),
