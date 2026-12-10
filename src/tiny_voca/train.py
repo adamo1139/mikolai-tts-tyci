@@ -118,8 +118,11 @@ class TrainingSystem(nn.Module):
         wave = m.vocoder(acoustic, m.frequency(target[..., 0]), lengths, phase=phase)
         stft, mel = self.spectral(wave, batch["wave"], lengths * c.hop)
         terms = dict(duration=duration, pause=pause, pitch=pitch, pitch_spread=pitch_spread, voicing=voicing, energy=energy,
-                     mel_head=mel_head, stft=stft, mel=mel)
-        loss = sum(weights[name] * value for name, value in terms.items())
+                     mel_head=mel_head)
+        auxiliary_loss = sum(weights[name] * value for name, value in terms.items())
+        reconstruction = weights["stft"] * stft + weights["mel"] * mel
+        loss = auxiliary_loss + reconstruction
+        terms.update(stft=stft, mel=mel)
         with torch.no_grad():
             voiced = sung
             predicted = m.predict_durations(hidden, token_mask, batch["tokens"])
@@ -134,7 +137,7 @@ class TrainingSystem(nn.Module):
                 pause_length_ratio=(predicted * pausable).sum() / pause_frames,
                 duration_length_ratio=(predicted_frames / lengths).mean(),
                 duration_length_error=((predicted_frames - lengths).abs() / lengths).mean())
-        return loss, terms, {"wave": wave, "reconstruction": weights["stft"] * stft + weights["mel"] * mel}
+        return loss, terms, {"wave": wave, "reconstruction": reconstruction, "auxiliary_loss": auxiliary_loss}
 
 
 def crops(fake, real, lengths, size, count):
@@ -187,17 +190,20 @@ def optimize_step(system, critics, optimizer, critic_optimizer, batch, step, rec
             # adversarial gradient was under 1% of the spectral one, i.e. switched off.
             # Scale the GAN term so that, inside the windows the critics saw, its
             # gradient is ``gan_ratio`` times the reconstruction gradient.
-            reconstruction_gradient = torch.autograd.grad(auxiliary["reconstruction"], wave, retain_graph=True)[0].gather(1, index)
-            gan_gradient = torch.autograd.grad(gan, wave, retain_graph=True)[0].gather(1, index)
+            reconstruction_gradient = torch.autograd.grad(auxiliary["reconstruction"], wave)[0]
+            gan_gradient = torch.autograd.grad(gan, wave)[0]
             ramp = min(1.0, (step - recipe["gan_start"] + 1) / max(recipe["gan_ramp"], 1))
             ratio = recipe["gan_ratio"]
             if "gan_change_step" in recipe and step >= recipe["gan_change_step"]:
                 ratio = recipe["gan_late_ratio"]
-            scale = (ratio * ramp * reconstruction_gradient.norm() / gan_gradient.norm().clamp_min(1e-12))
+            scale = (ratio * ramp * reconstruction_gradient.gather(1, index).norm() / gan_gradient.gather(1, index).norm().clamp_min(1e-12))
             scale = scale.clamp(max=recipe["gan_scale_max"]).detach()
             loss = loss + scale * gan
             metrics.update(discriminator=d_loss, adversarial=adversarial, feature_matching=matching, gan_scale=scale, gan_ratio=scale.new_tensor(ratio))
-            loss.backward()
+            # The two waveform gradients were already computed for the adaptive scale.
+            # Inject their full sum so overlapping crops keep their accumulated gradient.
+            wave_gradient = reconstruction_gradient + scale * gan_gradient
+            torch.autograd.backward((auxiliary["auxiliary_loss"], wave), (None, wave_gradient))
         finally:
             critics.requires_grad_(True)
     else:
