@@ -8,6 +8,7 @@ downloads and no infrastructure management happen here.
 
 import argparse
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 import uuid
 import io
@@ -335,6 +336,8 @@ def main():
                         "without marking vowel frames voiced")
     parser.add_argument("--no-preload", action="store_true", help="Load feature files lazily instead of before the first step")
     parser.add_argument("--avg-every", type=int, default=50, help="Local optimizer steps between weight averages under torchrun")
+    parser.add_argument("--loader-workers", type=int, default=0,
+                        help="CPU threads per rank to prepare the next batch during training (0: synchronous)")
     parser.add_argument("--no-cache", action="store_true", help="Read training features on demand without retaining them in RAM")
     parser.add_argument("--wandb", metavar="PROJECT", help="Log training and validation metrics to this W&B project")
     parser.add_argument("--wandb-name", "--wandb_name", help="Display name of the W&B run")
@@ -351,6 +354,8 @@ def main():
         parser.error("use --gan-change-step and --gan-late-ratio together")
     if args.gan_change_step is not None and (args.gan_change_step < args.gan_start or args.gan_late_ratio < 0):
         parser.error("late GAN phase must start at or after --gan-start and its ratio must be non-negative")
+    if args.loader_workers < 0:
+        parser.error("--loader-workers must be non-negative")
     if args.resume and args.init_from:
         parser.error("--init-from starts a new run; --resume continues one")
 
@@ -520,12 +525,14 @@ def train_run(args, world, rank, resources):
     start = time.monotonic()
     system.train()
 
+    committed_sampler = None
+
     def snapshot():
         cuda_rng = None
         if str(args.device).startswith("cuda"):
             cuda_rng = torch.cuda.get_rng_state(args.device) if world > 1 else torch.cuda.get_rng_state_all()
         local = {"optimizer": optimizer.state_dict(), "critic_optimizer": critic_optimizer.state_dict(),
-                 "sampler": sampler.state(), "torch_rng": torch.get_rng_state(), "cuda_rng": cuda_rng}
+                 "sampler": sampler.state() if committed_sampler is None else committed_sampler, "torch_rng": torch.get_rng_state(), "cuda_rng": cuda_rng}
         workers = []
         if world > 1:
             stream = io.BytesIO()
@@ -545,12 +552,28 @@ def train_run(args, world, rank, resources):
             atomic_save(state, args.output / f"step-{step:08d}.pt")
     window, window_steps, window_start = defaultdict(float), 0, time.monotonic()
     thermostat = Thermostat(args.max_temp, log=lambda message: print(json.dumps({"thermal": message}, ensure_ascii=False), flush=True))
+    loader = resources.enter_context(ThreadPoolExecutor(args.loader_workers)) if args.loader_workers else None
+
+    def queue_batch():
+        return [loader.submit(train.__getitem__, pool[i]) for i in sampler.next()]
+
+    pending = queue_batch() if loader else None
     while step < args.steps:
         paused = thermostat()                       # cooling time counts neither as training time nor in the speed figures
         start += paused
         window_start += paused
-        batch = collate([train[pool[i]] for i in sampler.next()], args.device)
+        wait_start = time.monotonic()
+        if loader:
+            items = [future.result() for future in pending]
+            # Save the cursor after the consumed batch, before looking one batch ahead.
+            committed_sampler = sampler.state()
+            pending = queue_batch() if step + 1 < args.steps else None
+        else:
+            items = [train[pool[i]] for i in sampler.next()]
+        data_wait = time.monotonic() - wait_start
+        batch = collate(items, args.device)
         metrics = optimize_step(system, critics, optimizer, critic_optimizer, batch, step, recipe)
+        metrics["data_wait_seconds"] = data_wait
         step += 1
         for key, value in metrics.items():
             window[key] += value
