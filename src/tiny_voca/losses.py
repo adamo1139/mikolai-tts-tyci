@@ -12,7 +12,7 @@ def masked_mean(value, mask):
 def magnitude(wave, fft, hop, window):
     spectrum = torch.stft(wave.float(), fft, hop, window=window, center=True, pad_mode="constant", return_complex=True)
     # sqrt(re^2 + im^2 + eps): finite gradient at exact zeros (padding, silence).
-    return torch.view_as_real(spectrum).square().sum(-1).add(1e-9).sqrt()
+    return torch.addcmul(spectrum.real.square(), spectrum.imag, spectrum.imag).add(1e-9).sqrt()
 
 
 def mel_filterbank(sample_rate, fft, n_mels):
@@ -50,16 +50,22 @@ class SpectralLoss(nn.Module):
 
     def forward(self, predicted, target, lengths):
         total = predicted.new_zeros((), dtype=torch.float32)
+        mel_inputs = None
         for fft, hop in self.resolutions:
             window = getattr(self, f"window_{fft}")
             p, t = magnitude(predicted, fft, hop, window), magnitude(target, fft, hop, window)
+            if (fft, hop) == self.mel[:2]:
+                mel_inputs = p, t
             mask = (torch.arange(p.shape[-1], device=p.device)[None] * hop < lengths[:, None]).float()[:, None]
             logarithmic = ((p.clamp_min(1e-5).log() - t.clamp_min(1e-5).log()).abs() * mask).sum() / (mask.sum() * p.shape[1]).clamp_min(1)
             # Spectral convergence per utterance; the floor keeps silent input finite.
             convergence = (((p - t).square() * mask).sum((1, 2)) + 1e-9).sqrt() / (t.square() * mask).sum((1, 2)).sqrt().clamp_min(1.0)
             total = total + logarithmic + convergence.mean()
         hop = self.mel[1]
-        p, t = self.log_mel(predicted), self.log_mel(target)
+        if mel_inputs is None:
+            p, t = self.log_mel(predicted), self.log_mel(target)
+        else:
+            p, t = (torch.log((self.filters @ spectrum).clamp_min(1e-5)) for spectrum in mel_inputs)
         mask = (torch.arange(p.shape[-1], device=p.device)[None] * hop < lengths[:, None]).float()[:, None]
         mel = ((p - t).abs() * mask).sum() / (mask.sum() * p.shape[1]).clamp_min(1)
         return total / len(self.resolutions), mel
@@ -108,23 +114,27 @@ class SpectrogramDiscriminator(nn.Module):
 class Discriminators(nn.Module):
     """Training-only waveform critics. Never included in an inference export."""
 
-    def __init__(self, periods=(2, 3, 5, 7, 11), resolutions=((512, 128), (1024, 256), (2048, 512))):
+    def __init__(self, periods=(2, 3, 5, 7, 11), resolutions=((512, 128), (1024, 256), (2048, 512)), *, bf16=False):
         super().__init__()
+        self.bf16 = bf16
         self.networks = nn.ModuleList([PeriodDiscriminator(p) for p in periods]
                                       + [SpectrogramDiscriminator(fft, hop) for fft, hop in resolutions])
 
     def forward(self, wave):
+        if self.bf16:
+            with torch.autocast("cuda", dtype=torch.bfloat16):
+                return [network(wave) for network in self.networks]
         return [network(wave) for network in self.networks]
 
 
 def discriminator_loss(real, fake):
-    return sum((r-1).square().mean() + f.square().mean()
+    return sum((r.float()-1).square().mean() + f.float().square().mean()
                for (r, _), (f, _) in zip(real, fake)) / len(real)
 
 
 def generator_gan_loss(real, fake):
-    adversarial = sum((f-1).square().mean() for f, _ in fake) / len(fake)
-    matching = sum(F.l1_loss(f, r.detach())
+    adversarial = sum((f.float()-1).square().mean() for f, _ in fake) / len(fake)
+    matching = sum(F.l1_loss(f.float(), r.detach().float())
                    for (_, rs), (_, fs) in zip(real, fake) for r, f in zip(rs, fs))
     matching = matching / sum(len(fs) for _, fs in fake)
     return adversarial, matching

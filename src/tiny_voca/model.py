@@ -315,7 +315,9 @@ class TinyVoca(nn.Module):
         return (c.pitch_reference_hz * torch.exp(log_f0.float())).clamp(c.f0_min, c.f0_max)
 
     def predict_durations(self, hidden, mask, tokens, speed=1.0):
-        output = self.duration(hidden, mask).float()
+        return self.durations_from_output(self.duration(hidden, mask).float(), mask, tokens, speed)
+
+    def durations_from_output(self, output, mask, tokens, speed=1.0):
         frames = torch.round(torch.expm1(output[..., 0].clamp(0, math.log1p(400))) / speed).long().clamp_min(1)
         # Every phoneme is audible for at least one frame. A pause-capable token
         # (edge, punctuation, word boundary) lasts its predicted length when the

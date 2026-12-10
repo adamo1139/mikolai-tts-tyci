@@ -125,7 +125,7 @@ class TrainingSystem(nn.Module):
         terms.update(stft=stft, mel=mel)
         with torch.no_grad():
             voiced = sung
-            predicted = m.predict_durations(hidden, token_mask, batch["tokens"])
+            predicted = m.durations_from_output(output, token_mask, batch["tokens"])
             predicted_frames = predicted.sum(1)
             pause_frames = (batch["durations"] * pausable).sum().clamp_min(1)
             terms.update(
@@ -210,8 +210,12 @@ def optimize_step(system, critics, optimizer, critic_optimizer, batch, step, rec
         loss.backward()
     grad = nn.utils.clip_grad_norm_(system.parameters(), recipe["grad_clip"], error_if_nonfinite=True)
     optimizer.step()
-    return {**{k: float(v.detach()) for k, v in metrics.items()}, "loss": float(loss.detach()), "grad_norm": float(grad),
-            "frames": int(batch["frame_lengths"].sum()), "utterances": len(batch["frame_lengths"])}
+    metrics.update(loss=loss.detach(), grad_norm=grad, frames=batch["frame_lengths"].sum())
+    values = torch.stack([value.detach() for value in metrics.values()]).tolist()
+    result = dict(zip(metrics, values))
+    result["frames"] = int(result["frames"])
+    result["utterances"] = len(batch["frame_lengths"])
+    return result
 
 
 def atomic_save(value, path):
@@ -369,6 +373,7 @@ def main():
                         "without marking vowel frames voiced")
     parser.add_argument("--no-preload", action="store_true", help="Load feature files lazily instead of before the first step")
     parser.add_argument("--avg-every", type=int, default=50, help="Local optimizer steps between weight averages under torchrun")
+    parser.add_argument("--critic-bf16", action="store_true", help="Run CUDA discriminator convolutions in bfloat16")
     parser.add_argument("--opus-cuda", action="store_true", help="Decode compact training Opus in the per-rank prefetch queue")
     parser.add_argument("--prefetch-batches", type=int, default=1, help="Prepared batches ahead per rank")
     parser.add_argument("--clip-cache-mib", type=int, default=0, help="Bounded prepared clip cache per rank with --no-cache")
@@ -453,7 +458,9 @@ def train_run(args, world, rank, resources):
         train.preload(pool)
         if rank == 0:
             validation.preload(validation_indices)
-    system, critics = TrainingSystem(c).to(args.device), Discriminators().to(args.device)
+    if args.critic_bf16 and (torch.device(args.device).type != "cuda" or not torch.cuda.is_bf16_supported()):
+        raise ValueError("--critic-bf16 requires a CUDA device with bfloat16 support")
+    system, critics = TrainingSystem(c).to(args.device), Discriminators(bf16=args.critic_bf16).to(args.device)
     count = sum(p.numel() for p in system.model.parameters())
     if count > 5_000_000:
         raise ValueError(f"inference parameter budget exceeded: {count:,}")
