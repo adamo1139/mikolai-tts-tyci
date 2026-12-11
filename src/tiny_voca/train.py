@@ -21,6 +21,7 @@ import torch
 import torch.distributed as dist
 from torch import nn
 from torch.nn import functional as F
+from . import fft_trace
 from .config import CHECKPOINT_FORMAT, Config
 from .data import PreparedClipCache, AnnotatedDataset, BucketSampler, collate, finish_batch, pad_batch
 from .losses import Discriminators, SpectralLoss, discriminator_loss, generator_gan_loss, masked_mean
@@ -281,7 +282,8 @@ def optimize_step(system, critics, optimizer, critic_optimizer, batch, step, rec
         finally:
             critics.requires_grad_(True)
     else:
-        loss.backward()
+        with torch.cuda.nvtx.range("training/backward") if fft_trace.active else nullcontext():
+            loss.backward()
     grad = nn.utils.clip_grad_norm_(system.parameters(), recipe["grad_clip"], error_if_nonfinite=True)
     optimizer.step()
     metrics.update(loss=loss.detach(), grad_norm=grad, frames=batch["frame_lengths"].sum())
@@ -762,6 +764,7 @@ def train_run(args, world, rank, resources):
         window_start += paused
         if nsight and step == profile_start:
             torch.cuda.cudart().cudaProfilerStart()
+            fft_trace.active = True
         if args.profile_steps > 0 and step == profile_start:
             activities = [torch.profiler.ProfilerActivity.CPU]
             if torch.device(args.device).type == "cuda":
@@ -809,6 +812,7 @@ def train_run(args, world, rank, resources):
         step += 1
         if nsight and step == min(profile_start + args.nsys_steps, args.steps):
             torch.cuda.synchronize()
+            fft_trace.active = False
             torch.cuda.cudart().cudaProfilerStop()
         for key, value in metrics.items():
             window[key] += value

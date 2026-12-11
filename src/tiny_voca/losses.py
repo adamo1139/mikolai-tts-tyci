@@ -1,5 +1,6 @@
 import math
 import torch
+from .fft_trace import fft_range
 from torch import nn
 from torch.nn import functional as F
 from torch.nn.utils.parametrizations import weight_norm
@@ -10,7 +11,8 @@ def masked_mean(value, mask):
 
 
 def magnitude(wave, fft, hop, window):
-    spectrum = torch.stft(wave.float(), fft, hop, window=window, center=True, pad_mode="constant", return_complex=True)
+    with fft_range("spectral_loss/stft", wave, fft, hop):
+        spectrum = torch.stft(wave.float(), fft, hop, window=window, center=True, pad_mode="constant", return_complex=True)
     # sqrt(re^2 + im^2 + eps): finite gradient at exact zeros (padding, silence).
     return torch.addcmul(spectrum.real.square(), spectrum.imag, spectrum.imag).add(1e-9).sqrt()
 
