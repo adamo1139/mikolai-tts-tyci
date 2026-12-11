@@ -205,20 +205,32 @@ class AnnotatedDataset:
         return item
 
 
-def collate(items, device="cpu"):
-    batch = {key: pad_sequence([x[key] for x in items], batch_first=True).to(device)
+def pad_batch(items):
+    batch = {key: pad_sequence([x[key] for x in items], batch_first=True)
              for key in ("tokens", "stress", "durations", "prosody", "pitch_trusted", "wave")}
-    batch["token_lengths"] = torch.tensor([x["tokens"].numel() for x in items], device=device)
-    batch["frame_lengths"] = torch.tensor([x["prosody"].shape[0] for x in items], device=device)
+    batch["token_lengths"] = torch.tensor([x["tokens"].numel() for x in items])
+    batch["frame_lengths"] = torch.tensor([x["prosody"].shape[0] for x in items])
+    batch["speakers"] = torch.tensor([x["speaker"] for x in items])
+    config = None
     if all("mel" in x for x in items):
-        batch["mel"] = pad_sequence([x["mel"] for x in items], batch_first=True).to(device)
+        batch["mel"] = pad_sequence([x["mel"] for x in items], batch_first=True)
     else:
         config = next(x["mel_config"] for x in items if "mel_config" in x)
+    return batch, config
+
+
+def finish_batch(padded, device):
+    tensors, config = padded
+    batch = {key: value.to(device) for key, value in tensors.items()}
+    if config is not None:
         mel = batch_mel(batch["wave"], config)
         valid = torch.arange(mel.shape[1], device=device) < batch["frame_lengths"][:, None]
         batch["mel"] = mel.masked_fill(~valid[:, :, None], 0)
-    batch["speakers"] = torch.tensor([x["speaker"] for x in items], device=device)
     return batch
+
+
+def collate(items, device="cpu"):
+    return finish_batch(pad_batch(items), device)
 
 
 class BucketSampler:

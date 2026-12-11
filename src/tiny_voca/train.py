@@ -22,7 +22,7 @@ import torch.distributed as dist
 from torch import nn
 from torch.nn import functional as F
 from .config import CHECKPOINT_FORMAT, Config
-from .data import PreparedClipCache, AnnotatedDataset, BucketSampler, collate
+from .data import PreparedClipCache, AnnotatedDataset, BucketSampler, collate, finish_batch, pad_batch
 from .losses import Discriminators, SpectralLoss, discriminator_loss, generator_gan_loss, masked_mean
 from .model import Attention, TinyVoca, rotate_qk
 from .text import frontend_fingerprint, frontend_identity
@@ -411,6 +411,7 @@ def main():
     parser.add_argument("--amp-bf16", action="store_true", help="Use CUDA BF16 autocast for generator training layers")
     parser.add_argument("--critic-bf16", action="store_true", help="Run CUDA discriminator convolutions in bfloat16")
     parser.add_argument("--opus-cuda", action="store_true", help="Decode compact training Opus in the per-rank prefetch queue")
+    parser.add_argument("--prefetch-collate", action="store_true", help="Pad the next batch on a background CPU thread per rank")
     parser.add_argument("--prefetch-batches", type=int, default=1, help="Prepared batches ahead per rank")
     parser.add_argument("--clip-cache-mib", type=int, default=0, help="Bounded prepared clip cache per rank with --no-cache")
     parser.add_argument("--loader-workers", type=int, default=0,
@@ -433,6 +434,8 @@ def main():
         parser.error("late GAN phase must start at or after --gan-start and its ratio must be non-negative")
     if args.opus_cuda and (not args.no_cache or not args.loader_workers or torch.device(args.device).type != "cuda"):
         parser.error("--opus-cuda needs CUDA, --no-cache and positive --loader-workers")
+    if args.prefetch_collate and args.loader_workers < 1:
+        parser.error("--prefetch-collate requires positive --loader-workers")
     if args.prefetch_batches < 1 or (args.prefetch_batches > 1 and not args.loader_workers):
         parser.error("prefetch depth must be positive and requires loader workers above one batch")
     if args.clip_cache_mib < 0 or (args.clip_cache_mib and not args.no_cache):
@@ -678,8 +681,18 @@ def train_run(args, world, rank, resources):
                 futures = [loader.submit(samples.__getitem__, i) for i in batch]
                 pending.append((futures, None, state))
 
+    def resolve_items(job, position):
+        if position is not None:
+            return job.result()[position]
+        return [future.result() for future in job]
+
+    def pad_pending(job, position):
+        return pad_batch(resolve_items(job, position))
+
+    pad_worker = resources.enter_context(ThreadPoolExecutor(1)) if args.prefetch_collate else None
     if loader:
         fill_queue(step)
+    next_padded = pad_worker.submit(pad_pending, *pending[0][:2]) if pad_worker and pending else None
     profile_start = step + 10
     profiler = None
     stop_requested = False
@@ -698,13 +711,21 @@ def train_run(args, world, rank, resources):
             job, position, committed_sampler = pending.popleft()
             batch_ready = job.done() if decoder else all(future.done() for future in job)
             result_start = time.monotonic()
-            items = job.result()[position] if decoder else [future.result() for future in job]
+            if pad_worker:
+                padded_ready = next_padded.done()
+                padded = next_padded.result()
+            else:
+                items = resolve_items(job, position)
             result_seconds = time.monotonic() - result_start
             fill_queue(step + 1)
+            if pad_worker:
+                next_padded = pad_worker.submit(pad_pending, *pending[0][:2]) if pending else None
         else:
             items = [samples[pool[i]] for i in sampler.next()]
         data_wait = time.monotonic() - wait_start
-        batch = collate(items, args.device)
+        batch = finish_batch(padded, args.device) if pad_worker else collate(items, args.device)
+        if pad_worker:
+            del padded
         compute_start = time.monotonic()
         metrics = optimize_step(system, critics, optimizer, critic_optimizer, batch, step, recipe)
         if args.profile_steps:
@@ -713,6 +734,8 @@ def train_run(args, world, rank, resources):
         if loader:
             metrics["prefetch_ready_fraction"] = float(batch_ready)
             metrics["prefetch_result_seconds"] = result_seconds
+        if pad_worker:
+            metrics["padded_batch_ready_fraction"] = float(padded_ready)
         metrics["data_wait_seconds"] = data_wait
         if clip_cache is not None:
             metrics["clip_cache_hit_fraction"], metrics["clip_cache_gib"] = clip_cache.stats()

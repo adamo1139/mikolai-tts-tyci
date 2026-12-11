@@ -283,7 +283,8 @@ class ModelTests(unittest.TestCase):
                 return result
             run(["--output", str(root / "resumed"), "--steps", "1"])
             run(["--output", str(root / "resumed"), "--steps", "2", "--resume", str(root / "resumed/last.pt")])
-            run(["--output", str(root / "continuous"), "--steps", "2"])
+            run(["--output", str(root / "continuous"), "--steps", "2", "--loader-workers", "1",
+                 "--prefetch-batches", "2", "--prefetch-collate"])
             resumed = torch.load(root / "resumed/last.pt", weights_only=True)
             continuous = torch.load(root / "continuous/last.pt", weights_only=True)
             self.assertEqual(resumed["step"], 2)
