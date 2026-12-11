@@ -64,12 +64,32 @@ class StreamingDecodeTest(unittest.TestCase):
         import json
         import sys
         import tempfile
+        from threading import Event
         from helpers import small_config, write_annotations
         from tiny_voca import train
 
         # Use CPU fixtures through the real Opus worker and SQLite lifecycle.
         # Only device selection is bypassed; predecoded fixtures need no GPU.
         run = train.train_run
+        pad = train.pad_batch
+        optimize = train.optimize_step
+        fifth_padded = Event()
+        padded_count = 0
+
+        def watch_padding(items):
+            nonlocal padded_count
+            result = pad(items)
+            padded_count += 1
+            if padded_count == 5:
+                fifth_padded.set()
+            return result
+
+        def check_lookahead(*args, **kwargs):
+            # With step 1 consumed, the worker can already pad steps 2–5.
+            if args[5] == 0:
+                self.assertTrue(fifth_padded.wait(timeout=5))
+                self.assertEqual(padded_count, 5)
+            return optimize(*args, **kwargs)
 
         def cpu_run(args, world, rank, resources):
             args.opus_cuda = True
@@ -81,16 +101,22 @@ class StreamingDecodeTest(unittest.TestCase):
             (root / "config.json").write_text(json.dumps(config.to_dict()))
             argv = ["train", "--device", "cpu", "--config", str(root / "config.json"),
                     "--output", str(root / "out"), "--no-cache", "--prefetch-collate",
-                    "--loader-workers", "1", "--prefetch-batches", "2", "--log-every", "1",
-                    "--steps", "4", "--batch-frames", "200", "--max-batch", "2"]
+                    "--loader-workers", "1", "--prefetch-batches", "6", "--log-every", "1",
+                    "--steps", "7", "--batch-frames", "200", "--max-batch", "2"]
             for split in ("train", "validation"):
                 argv.extend(["--" + split, str(write_annotations(root, config, split))])
-            with patch.object(sys, "argv", argv), patch.object(train, "train_run", cpu_run), \
-                    patch("torch.cuda.current_device", return_value=0):
+            with (patch.object(sys, "argv", argv), patch.object(train, "train_run", cpu_run),
+                  patch.object(train, "pad_batch", watch_padding), patch.object(train, "optimize_step", check_lookahead),
+                  patch("torch.cuda.current_device", return_value=0)):
                 train.main()
-            reports = (root / "out/metrics.jsonl").read_text().splitlines()
-            self.assertEqual([json.loads(r)["step"] for r in reports], [1, 2, 3, 4])
-            self.assertTrue(all(json.loads(r)["cpu_seconds_per_1000_audio"] > 0 for r in reports))
+            reports = [json.loads(r) for r in (root / "out/metrics.jsonl").read_text().splitlines()]
+            self.assertEqual([r["step"] for r in reports], list(range(1, 8)))
+            self.assertEqual(padded_count, 7)
+            self.assertTrue(all(r["cpu_seconds_per_1000_audio"] > 0 for r in reports))
+            self.assertGreater(reports[0]["prefill_seconds"], 0)
+            self.assertLessEqual(reports[0]["prefill_seconds"], reports[0]["elapsed_seconds"])
+            self.assertTrue(all("prefill_seconds" not in r for r in reports[1:]))
+            self.assertTrue(all(r["padded_batch_ready_fraction"] == 1 for r in reports[:5]))
 
     def test_prepare_preserves_order_on_invalid_ogg(self):
         from tiny_voca.audio import decode_opus

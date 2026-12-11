@@ -490,7 +490,9 @@ def main():
     parser.add_argument("--opus-cuda", action="store_true", help="Decode compact training Opus in the per-rank prefetch queue")
     parser.add_argument("--fused-opus-resample", action="store_true", help="Resample compact mono Opus for 24 kHz training in one Triton kernel per batch")
     parser.add_argument("--opus-resident-mib", type=int, default=0, help="Per-rank byte budget in MiB for retained decoder outputs (0 uses host PCM)")
-    parser.add_argument("--prefetch-collate", action="store_true", help="Pad the next batch on a background CPU thread per rank")
+    parser.add_argument("--prefetch-collate", action="store_true", help="Pad batches on a background CPU thread per rank")
+    parser.add_argument("--pad-ahead", type=int, default=4,
+                        help="Batches to pad ahead with --prefetch-collate, capped at --prefetch-batches (default: 4)")
     parser.add_argument("--opus-decode-batch", type=int, default=1024, choices=range(1, 2049), metavar="1..2048")
     parser.add_argument("--opus-read-workers", type=int, default=4)
     parser.add_argument("--prefetch-batches", type=int, default=1, help="Prepared batches ahead per rank")
@@ -533,6 +535,8 @@ def main():
         parser.error("--opus-read-workers must be positive")
     if args.prefetch_collate and args.loader_workers < 1:
         parser.error("--prefetch-collate requires positive --loader-workers")
+    if args.pad_ahead < 1:
+        parser.error("--pad-ahead must be positive")
     if args.prefetch_batches < 1 or (args.prefetch_batches > 1 and not args.loader_workers):
         parser.error("prefetch depth must be positive and requires loader workers above one batch")
     if args.clip_cache_mib < 0 or (args.clip_cache_mib and not args.no_cache):
@@ -797,15 +801,6 @@ def train_run(args, world, rank, resources):
         # SQLite and the CuPy stream context belong to this executor's thread.
         resources.callback(lambda: decoder.submit(opus_batches.close).result())
 
-    def fill_queue(consumed_step):
-        target = min(args.prefetch_batches, args.steps - consumed_step)
-        while len(pending) < target:
-            if decoder:
-                pending.append((decoder.submit(next, opus_batches), None))
-            else:
-                batch, state = next_batch()
-                pending.append(([loader.submit(samples.__getitem__, i) for i in batch], state))
-
     def resolve_items(job):
         if decoder:
             return job.result()[0]
@@ -821,14 +816,42 @@ def train_run(args, world, rank, resources):
             return pad_batch(items)
 
     pad_worker = resources.enter_context(ThreadPoolExecutor(1)) if args.prefetch_collate else None
+    padded_jobs = deque()
+    pad_depth = min(args.pad_ahead, args.prefetch_batches) if pad_worker else 0
+
+    def fill_queue(consumed_step):
+        target = min(args.prefetch_batches, args.steps - consumed_step)
+        while len(pending) < target:
+            if decoder:
+                pending.append((decoder.submit(next, opus_batches), None))
+            else:
+                batch, state = next_batch()
+                pending.append(([loader.submit(samples.__getitem__, i) for i in batch], state))
+        # Cover the front of the same queue. Padding must never advance the
+        # sampler or retain decoded groups beyond the existing prefetch depth.
+        while len(padded_jobs) < min(pad_depth, target):
+            job, _ = pending[len(padded_jobs)]
+            padded_jobs.append(pad_worker.submit(pad_pending, job))
+
     if args.fft_block_rows:
         widths = [c.n_fft, c.synth_fft, c.noise_fft, system.spectral.mel[0]]
         widths.extend(fft for fft, _ in system.spectral.resolutions)
         fft_blocks.warm_plans(args.device, widths, args.fft_block_rows)
         resources.callback(fft_blocks.block_rows.reset, fft_blocks.block_rows.set(args.fft_block_rows))
+    prefill_seconds = None
     if loader:
+        prefill_start = time.monotonic()
         fill_queue(step)
-    next_padded = pad_worker.submit(pad_pending, pending[0][0]) if pad_worker and pending else None
+        if pad_worker:
+            # Start with one batch in reserve. Charge this once to the first
+            # window's elapsed time, separately from waits inside the loop.
+            prime = min(2, len(padded_jobs))
+            for i in range(prime):
+                padded_jobs[i].result()
+            prefill_seconds = time.monotonic() - prefill_start
+            if rank == 0:
+                print(json.dumps({"pad_ahead": pad_depth, "primed_batches": prime,
+                                  "rank0_prefill_seconds": prefill_seconds}), flush=True)
     profile_start = step + 10
     profiler = None
     stop_requested = False
@@ -851,17 +874,18 @@ def train_run(args, world, rank, resources):
             batch_ready = job.done() if decoder else all(future.done() for future in job)
             result_start = time.monotonic()
             if pad_worker:
+                next_padded = padded_jobs.popleft()
                 padded_ready = next_padded.done()
                 with trace_range("wait_for_padded_batch"):
                     padded = next_padded.result()
+                del next_padded
             else:
                 items = resolve_items(job)
             if decoder:
                 committed_sampler = job.result()[1]
+            del job
             result_seconds = time.monotonic() - result_start
             fill_queue(step + 1)
-            if pad_worker:
-                next_padded = pad_worker.submit(pad_pending, pending[0][0]) if pending else None
         else:
             items = [samples[pool[i]] for i in sampler.next()]
         data_wait = time.monotonic() - wait_start
@@ -943,6 +967,9 @@ def train_run(args, world, rank, resources):
             names = sorted(device_sums)
             # Process CPU time covers each rank's training and loader threads.
             window["cpu_seconds"] = time.process_time() - cpu_start
+            if prefill_seconds is not None:
+                window["prefill_seconds"] = prefill_seconds
+                prefill_seconds = None
             host_names = sorted(window)
             totals = torch.cat((torch.stack([device_sums[key] for key in names]),
                                 torch.tensor([window[key] for key in host_names], dtype=torch.float64, device=args.device)))
@@ -950,6 +977,8 @@ def train_run(args, world, rank, resources):
                 dist.all_reduce(totals)
             record = {key: value if key in ("frames", "utterances", "cpu_seconds") else value / (world * window_steps)
                       for key, value in zip(names + host_names, totals.tolist())}
+            if "prefill_seconds" in record:
+                record["prefill_seconds"] *= window_steps
             audio_seconds = record["frames"] * c.hop / c.sample_rate
             record["cpu_seconds_per_1000_audio"] = 1000 * record.pop("cpu_seconds") / audio_seconds
             record.update(step=step, elapsed_seconds=elapsed, steps_per_second=window_steps / max(seconds, 1e-9),
