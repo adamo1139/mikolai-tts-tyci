@@ -21,7 +21,7 @@ import torch
 import torch.distributed as dist
 from torch import nn
 from torch.nn import functional as F
-from . import fft_trace
+from . import fft_trace, fft_blocks
 from .config import CHECKPOINT_FORMAT, Config
 from .data import PreparedClipCache, AnnotatedDataset, BucketSampler, collate, finish_batch, pad_batch
 from .losses import Discriminators, SpectralLoss, discriminator_loss, generator_gan_loss, masked_mean
@@ -458,6 +458,7 @@ def main():
                         "without marking vowel frames voiced")
     parser.add_argument("--no-preload", action="store_true", help="Load feature files lazily instead of before the first step")
     parser.add_argument("--avg-every", type=int, default=50, help="Local optimizer steps between weight averages under torchrun")
+    parser.add_argument("--fft-block-rows", type=int, default=0, help="Reuse a fixed CUDA RFFT batch size (0 uses native variable shapes)")
     parser.add_argument("--nsys-steps", type=int, default=6, help="Steps captured on the rank launched with TYCI_NSYS_TRACE=1")
     parser.add_argument("--profile-steps", type=int, default=0,
                         help="After 10 warmup steps, profile this many local steps per rank and write operator timings")
@@ -490,6 +491,8 @@ def main():
         parser.error("late GAN phase must start at or after --gan-start and its ratio must be non-negative")
     if args.opus_cuda and (not args.no_cache or not args.loader_workers or torch.device(args.device).type != "cuda"):
         parser.error("--opus-cuda needs CUDA, --no-cache and positive --loader-workers")
+    if args.fft_block_rows < 0 or (args.fft_block_rows and torch.device(args.device).type != "cuda"):
+        parser.error("--fft-block-rows requires a positive size and CUDA, or 0 to disable")
     if args.nsys_steps < 1:
         parser.error("--nsys-steps must be positive")
     if args.opus_read_workers < 1:
@@ -674,7 +677,7 @@ def train_run(args, world, rank, resources):
                                                              "train_utterances": len(pool), "datasets": fingerprints}, indent=2) + "\n")
         print(json.dumps({"inference_parameters": count, "training_only_parameters": sum(p.numel() for p in system.mel_head.parameters())
                           + sum(p.numel() for p in critics.parameters()), "train_utterances": len(pool), "start_step": step,
-                          "compile_rope": args.compile_rope, "amp_bf16": args.amp_bf16, "branched": bool(args.init_from), "resumed": bool(args.resume)}), flush=True)
+                          "fft_block_rows": args.fft_block_rows, "compile_rope": args.compile_rope, "amp_bf16": args.amp_bf16, "branched": bool(args.init_from), "resumed": bool(args.resume)}), flush=True)
     start = time.monotonic()
     system.train()
 
@@ -752,6 +755,11 @@ def train_run(args, world, rank, resources):
             return pad_batch(items)
 
     pad_worker = resources.enter_context(ThreadPoolExecutor(1)) if args.prefetch_collate else None
+    if args.fft_block_rows:
+        widths = [c.n_fft, c.synth_fft, c.noise_fft, system.spectral.mel[0]]
+        widths.extend(fft for fft, _ in system.spectral.resolutions)
+        fft_blocks.warm_plans(args.device, widths, args.fft_block_rows)
+        resources.callback(fft_blocks.block_rows.reset, fft_blocks.block_rows.set(args.fft_block_rows))
     if loader:
         fill_queue(step)
     next_padded = pad_worker.submit(pad_pending, pending[0][0]) if pad_worker and pending else None

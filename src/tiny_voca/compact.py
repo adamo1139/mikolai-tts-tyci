@@ -3,7 +3,7 @@ from functools import lru_cache
 
 import numpy as np
 import torch
-from .fft_trace import fft_range
+from .fft_blocks import centered_stft
 import torch.nn.functional as F
 
 from .audio import PreparedWave, read_wave, convert_wave
@@ -40,8 +40,6 @@ def _mel_kernels(sr, fft, bands, device):
 
 def batch_mel(wave, config):
     window, filters = _mel_kernels(config.sample_rate, config.n_fft, config.n_mels, wave.device)
-    with fft_range("batch_mel/stft", wave, config.n_fft, config.hop):
-        spectrum = torch.stft(wave.float(), config.n_fft, config.hop, window=window,
-                              center=True, pad_mode="constant", return_complex=True)
-    power = spectrum[:, :, :-1].abs().square()
+    spectrum = centered_stft(wave.float(), config.n_fft, config.hop, window, "batch_mel/stft", drop_last=True)
+    power = spectrum.abs().square()
     return (filters @ power).clamp_min(1e-5).log().transpose(1, 2)

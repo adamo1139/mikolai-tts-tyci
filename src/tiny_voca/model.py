@@ -19,6 +19,7 @@ is what keeps the voice from sounding buzzy or unstable at this size.
 import math
 import torch
 from .fft_trace import fft_range
+from .fft_blocks import block_rows, centered_stft, synthesis_istft, transform_blocks
 from torch import nn
 from torch.nn import functional as F
 from .config import Config
@@ -152,13 +153,11 @@ def pulse_train(f0, sample_rate, hop, limit=0.47, phase=None):
 
 def filtered(source, response, fft, hop, window):
     """Time-varying filtering: response [B, frames, bins] multiplies the STFT."""
-    with fft_range("vocoder/stft", source, fft, hop):
-        spectrum = torch.stft(source, fft, hop, window=window, center=True, pad_mode="constant", return_complex=True)
+    spectrum = centered_stft(source, fft, hop, window, "vocoder/stft")
     if spectrum.shape[-1] != response.shape[1]:
         raise ValueError("filter frames do not match the source")
     filtered_spectrum = spectrum * response.transpose(1, 2)
-    with fft_range("vocoder/istft", filtered_spectrum, fft, hop):
-        return torch.istft(filtered_spectrum, fft, hop, window=window, center=True, length=source.shape[-1])
+    return synthesis_istft(filtered_spectrum, fft, hop, window, source.size(-1))
 
 
 def cepstrum_response(causal, anticausal, fft):
@@ -168,8 +167,12 @@ def cepstrum_response(causal, anticausal, fft):
     buffer[..., :causal.shape[-1]] = causal
     if anticausal is not None:
         buffer[..., fft - anticausal.shape[-1]:] = anticausal.flip(-1)
-    with fft_range("vocoder/cepstrum_rfft", buffer, fft):
-        spectrum = torch.fft.rfft(buffer, dim=-1)
+    rows = block_rows.get()
+    if rows:
+        spectrum = transform_blocks(buffer, rows, "vocoder/cepstrum_rfft")
+    else:
+        with fft_range("vocoder/cepstrum_rfft", buffer, fft):
+            spectrum = torch.fft.rfft(buffer, dim=-1)
     return torch.polar(torch.exp(spectrum.real.clamp(-14, 6)), spectrum.imag)
 
 
