@@ -8,6 +8,7 @@ byte encoding from the old front end and is never read here.
 from array import array
 from collections import OrderedDict
 from threading import Lock
+from itertools import accumulate
 import hashlib
 import mmap
 import json
@@ -15,6 +16,7 @@ from pathlib import Path
 import torch
 from torch.nn.utils.rnn import pad_sequence
 
+from .audio import convert_wave
 from .compact import load_features, batch_mel
 from .text import PHONE_IDS, SYMBOL_TO_ID, VOWELS, frontend_fingerprint
 
@@ -109,7 +111,7 @@ class IndexedManifest:
 
 
 class AnnotatedDataset:
-    def __init__(self, manifest, config, acoustic_root=None, cache=True, voiced_vowels=False):
+    def __init__(self, manifest, config, acoustic_root=None, cache=True, voiced_vowels=False, fused_opus_resample=False):
         self.manifest = Path(manifest)
         metadata_path = self.manifest.parent / "annotations.json"
         if not metadata_path.exists():
@@ -155,6 +157,7 @@ class AnnotatedDataset:
             if max(row["tokens"]) >= config.vocab_size or min(row["tokens"]) < 1 or row["speaker"] not in config.speakers:
                 raise ValueError(f"invalid token or speaker: {row['id']}")
         self._cache = {} if cache else None
+        self.fused_opus_resample = fused_opus_resample
         self.voiced_vowels = voiced_vowels
 
     def __len__(self):
@@ -177,9 +180,10 @@ class AnnotatedDataset:
         path = (self.root / row["path"]).resolve()
         if not path.is_relative_to(self.root.resolve()):
             raise ValueError("feature file escapes the acoustic root")
-        stored = load_features(path, row, c, pcm)
+        stored = load_features(path, row, c, pcm, defer_resample=self.fused_opus_resample)
         t = row["frames"]
-        if ("mel" in stored and stored["mel"].shape != (t, c.n_mels)) or stored["prosody"].shape != (t, 3) or stored["wave"].shape != (t * c.hop,):
+        if (("mel" in stored and stored["mel"].shape != (t, c.n_mels)) or stored["prosody"].shape != (t, 3)
+                or ("wave" in stored and stored["wave"].shape != (t * c.hop,))):
             raise ValueError(f"feature dimensions differ from the manifest: {path.name}")
         if any(not torch.isfinite(stored[k]).all() for k in stored if k in ("mel", "prosody", "wave")):
             raise ValueError("non-finite features")
@@ -192,10 +196,11 @@ class AnnotatedDataset:
             # untrusted, so the pitch loss still ignores what the tracker did not measure.
             vowel = torch.repeat_interleave(torch.tensor([t in VOWEL_IDS for t in row["tokens"]]), torch.tensor(row["durations"]))
             voiced = torch.maximum(voiced, vowel.to(voiced.dtype))
+        wave_key = "pcm48" if "pcm48" in stored else "wave"
         item = {
             "tokens": torch.tensor(row["tokens"], dtype=torch.long), "stress": torch.tensor(row["stress"], dtype=torch.long),
             "durations": torch.tensor(row["durations"], dtype=torch.long), "speaker": c.speakers.index(row["speaker"]),
-            "wave": stored["wave"], **({"mel": stored["mel"]} if "mel" in stored else {"mel_config": c}),
+            wave_key: stored[wave_key], **({"mel": stored["mel"]} if "mel" in stored else {"mel_config": c}),
             # Continuous log pitch, voiced flag, normalized log energy.
             "prosody": torch.stack((pitch, voiced, (stored["prosody"][:, 2] - c.energy_mean) / c.energy_scale), dim=-1),
             "pitch_trusted": trusted,
@@ -207,7 +212,7 @@ class AnnotatedDataset:
 
 def pad_batch(items):
     batch = {key: pad_sequence([x[key] for x in items], batch_first=True)
-             for key in ("tokens", "stress", "durations", "prosody", "pitch_trusted", "wave")}
+             for key in ("tokens", "stress", "durations", "prosody", "pitch_trusted")}
     batch["token_lengths"] = torch.tensor([x["tokens"].numel() for x in items])
     batch["frame_lengths"] = torch.tensor([x["prosody"].shape[0] for x in items])
     if any(x["durations"].shape != x["tokens"].shape or x["tokens"].numel() == 0 for x in items):
@@ -222,12 +227,32 @@ def pad_batch(items):
         batch["mel"] = pad_sequence([x["mel"] for x in items], batch_first=True)
     else:
         config = next(x["mel_config"] for x in items if "mel_config" in x)
+    if all("pcm48" in item for item in items):
+        clips = [item["pcm48"] for item in items]
+        batch["pcm48"] = torch.cat(clips)
+        batch["pcm_offsets"] = torch.tensor(list(accumulate((clip.numel() for clip in clips), initial=0)))
+    else:
+        waves = []
+        for item in items:
+            if "wave" in item:
+                waves.append(item["wave"])
+            else:
+                # A mixed batch can contain a recovered soundfile waveform or legacy features.
+                pcm = item["pcm48"].numpy().astype("float32") / 32768
+                wave = torch.from_numpy(convert_wave(pcm, 48000, config))
+                width = item["prosody"].shape[0] * config.hop
+                waves.append(torch.nn.functional.pad(wave, (0, width - wave.numel())))
+        batch["wave"] = pad_sequence(waves, batch_first=True)
     return batch, config
 
 
 def finish_batch(padded, device):
     tensors, config = padded
     batch = {key: value.to(device) for key, value in tensors.items()}
+    if "pcm48" in batch:
+        from .opus_resample import resample
+        width = batch["prosody"].shape[1] * config.hop
+        batch["wave"] = resample(batch.pop("pcm48"), batch.pop("pcm_offsets"), width)
     if config is not None:
         mel = batch_mel(batch["wave"], config)
         valid = torch.arange(mel.shape[1], device=device) < batch["frame_lengths"][:, None]

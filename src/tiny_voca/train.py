@@ -466,6 +466,7 @@ def main():
     parser.add_argument("--amp-bf16", action="store_true", help="Use CUDA BF16 autocast for generator training layers")
     parser.add_argument("--critic-bf16", action="store_true", help="Run CUDA discriminator convolutions in bfloat16")
     parser.add_argument("--opus-cuda", action="store_true", help="Decode compact training Opus in the per-rank prefetch queue")
+    parser.add_argument("--fused-opus-resample", action="store_true", help="Resample compact mono Opus for 24 kHz training in one Triton kernel per batch")
     parser.add_argument("--prefetch-collate", action="store_true", help="Pad the next batch on a background CPU thread per rank")
     parser.add_argument("--opus-decode-batch", type=int, default=1024, choices=range(1, 2049), metavar="1..2048")
     parser.add_argument("--opus-read-workers", type=int, default=4)
@@ -489,6 +490,8 @@ def main():
         parser.error("use --gan-change-step and --gan-late-ratio together")
     if args.gan_change_step is not None and (args.gan_change_step < args.gan_start or args.gan_late_ratio < 0):
         parser.error("late GAN phase must start at or after --gan-start and its ratio must be non-negative")
+    if args.fused_opus_resample and not args.opus_cuda:
+        parser.error("--fused-opus-resample requires --opus-cuda")
     if args.opus_cuda and (not args.no_cache or not args.loader_workers or torch.device(args.device).type != "cuda"):
         parser.error("--opus-cuda needs CUDA, --no-cache and positive --loader-workers")
     if args.fft_block_rows < 0 or (args.fft_block_rows and torch.device(args.device).type != "cuda"):
@@ -547,7 +550,8 @@ def train_run(args, world, rank, resources):
     torch.manual_seed(args.seed)
     torch.backends.cuda.matmul.allow_tf32 = True
     torch.backends.cudnn.allow_tf32 = True
-    train = AnnotatedDataset(args.train, c, cache=not args.no_cache, voiced_vowels=not args.recorded_voicing)
+    train = AnnotatedDataset(args.train, c, cache=not args.no_cache, voiced_vowels=not args.recorded_voicing,
+                             fused_opus_resample=args.fused_opus_resample)
     validation = AnnotatedDataset(args.validation, c, voiced_vowels=not args.recorded_voicing)
     check_leakage(train, validation)
     if train.annotation != validation.annotation:

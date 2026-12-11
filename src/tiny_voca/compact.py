@@ -15,20 +15,29 @@ def load_prosody(path):
     return torch.load(path, map_location="cpu", weights_only=True)["prosody"]
 
 
-def load_features(path, row, config, pcm=None):
+def load_features(path, row, config, pcm=None, *, defer_resample=False):
     if path.suffix != ".npy":
         return torch.load(path, map_location="cpu", weights_only=True)
-    if pcm is None:
-        samples = read_wave(row["audio_path"], config)
-    elif isinstance(pcm, PreparedWave):
-        samples = pcm.samples
+    if (defer_resample and config.sample_rate == 24000 and isinstance(pcm, np.ndarray)
+            and pcm.dtype == np.int16 and (pcm.ndim == 1 or (pcm.ndim == 2 and pcm.shape[1] == 1))):
+        # A decoder slice can own a much larger shared group. Cache just this clip.
+        wave = torch.from_numpy(pcm.reshape(-1).copy())
+        key, samples = "pcm48", (wave.numel() + 1) // 2
     else:
-        samples = convert_wave(pcm.astype(np.float32) / 32768, 48000, config)
-    wave = torch.from_numpy(samples)
-    padding = row["frames"] * config.hop - wave.numel()
+        if pcm is None:
+            data = read_wave(row["audio_path"], config)
+        elif isinstance(pcm, PreparedWave):
+            data = pcm.samples
+        else:
+            data = convert_wave(pcm.astype(np.float32) / 32768, 48000, config)
+        wave = torch.from_numpy(data)
+        key, samples = "wave", wave.numel()
+    padding = row["frames"] * config.hop - samples
     if not 0 <= padding < config.hop:
         raise ValueError(f"source audio length changed: {row['audio_path']}")
-    return {"wave": F.pad(wave, (0, padding)), "prosody": load_prosody(path)}
+    if key == "wave" and padding:
+        wave = F.pad(wave, (0, padding))
+    return {key: wave, "prosody": load_prosody(path)}
 
 
 @lru_cache(maxsize=16)
