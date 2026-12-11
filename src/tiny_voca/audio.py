@@ -78,11 +78,11 @@ class OpusFallbackCache:
         return wave
 
 
-def decode_opus(device, paths, batch_size, cache):
+def decode_opus(device, paths, batch_size, cache, *, checked=False):
     import cupy
     from opus_gpu import decode_many
     with closing(cache.connect()) as db, cupy.cuda.Device(device):
-        decoded = cache.lookup(db, paths)
+        decoded = {} if checked else cache.lookup(db, paths)
         remaining = [p for p in paths if p not in decoded]
         while remaining:
             try:

@@ -33,23 +33,43 @@ WEIGHTS = {"duration": 1.0, "pause": 1.0, "pitch": 2.0, "pitch_spread": 2.0, "vo
 SEMITONES = 12 / math.log(2)
 
 
-def prepare_opus_batches(train, batches, workers, cache, device, fallback_cache):
-    from .audio import decode_opus
-
-    ready, missing, paths = {}, [], {}
-    for index in dict.fromkeys(i for batch in batches for i in batch):
-        item = cache.lookup(index) if cache is not None else None
-        if item is None:
-            missing.append(index)
+def plan_opus_batches(train, next_batch, count, available, cache, fallback_cache, db):
+    batches, states, ready, missing, paths = [], [], {}, set(), {}
+    queued, recovered = set(), {}
+    while len(batches) < available:
+        batch, state = next_batch()
+        batches.append(batch)
+        states.append(state)
+        new_paths = set()
+        for index in batch:
+            if index in ready or index in missing:
+                continue
+            item = cache.lookup(index) if cache is not None else None
+            if item is not None:
+                ready[index] = item
+                continue
+            missing.add(index)
             row = train.rows[index]
             if row["path"].endswith(".npy"):
                 path = Path(row["audio_path"])
                 if path.suffix.lower() in (".ogg", ".opus"):
                     paths[index] = path
-        else:
-            ready[index] = item
-    unique_paths = list(dict.fromkeys(paths.values()))
-    decoded = dict(decode_opus(device, unique_paths, 256, fallback_cache)) if unique_paths else {}
+                    new_paths.add(path)
+        new_paths.difference_update(queued, recovered)
+        recovered.update(fallback_cache.lookup(db, list(new_paths)))
+        queued.update(new_paths.difference(recovered))
+        if len(batches) >= count and (not queued or len(queued) >= 128):
+            break
+    return batches, states, ready, missing, paths, recovered
+
+
+def prepare_opus_batches(train, batches, workers, cache, device, fallback_cache, ready, missing, paths, recovered):
+    from .audio import decode_opus
+
+    unique_paths = list(dict.fromkeys(p for p in paths.values() if p not in recovered))
+    decoded = recovered
+    if unique_paths:
+        decoded.update(decode_opus(device, unique_paths, 256, fallback_cache, checked=True))
 
     def prepare(index):
         pcm = decoded[paths[index]] if index in paths else None
@@ -627,6 +647,12 @@ def train_run(args, world, rank, resources):
     device_index = torch.cuda.current_device() if decoder else None
     group_size = max(1, args.prefetch_batches // 2) if decoder else 1
     pending = deque()
+    plan_db = fallback_cache.connect() if decoder else None
+    if plan_db is not None:
+        resources.callback(plan_db.close)
+
+    def next_batch():
+        return [pool[i] for i in sampler.next()], sampler.state()
 
     def fill_queue(consumed_step):
         target = min(args.prefetch_batches, args.steps - consumed_step)
@@ -634,16 +660,17 @@ def train_run(args, world, rank, resources):
             count = min(group_size, target - len(pending))
             if pending and count < group_size:
                 break
-            batches, states = [], []
-            for _ in range(count):
-                batches.append([pool[i] for i in sampler.next()])
-                states.append(sampler.state())
             if decoder:
-                group = decoder.submit(prepare_opus_batches, train, batches, loader, clip_cache, device_index, fallback_cache)
+                available = args.steps - consumed_step - len(pending)
+                batches, states, *plan = plan_opus_batches(train, next_batch, count, available,
+                                                           clip_cache, fallback_cache, plan_db)
+                group = decoder.submit(prepare_opus_batches, train, batches, loader, clip_cache,
+                                       device_index, fallback_cache, *plan)
                 pending.extend((group, i, state) for i, state in enumerate(states))
             else:
-                futures = [loader.submit(samples.__getitem__, i) for i in batches[0]]
-                pending.append((futures, None, states[0]))
+                batch, state = next_batch()
+                futures = [loader.submit(samples.__getitem__, i) for i in batch]
+                pending.append((futures, None, state))
 
     if loader:
         fill_queue(step)
