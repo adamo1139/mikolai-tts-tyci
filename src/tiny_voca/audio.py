@@ -87,11 +87,13 @@ def _opus_stream(device):
         return cupy.cuda.Stream(non_blocking=True)
 
 
-def stream_opus(device, requests, cache, db, batch_size, workers):
+def stream_opus(device, requests, cache, db, batch_size, workers, resident_queue=None):
     """Fill destination dictionaries as decode_many consumes its lazy input."""
     import cupy
     from opus_gpu import decode_many
 
+    from .resident_opus import GroupReader
+    reader = GroupReader(resident_queue) if resident_queue is not None else None
     pending = deque()
 
     def paths():
@@ -105,12 +107,12 @@ def stream_opus(device, requests, cache, db, batch_size, workers):
     with cupy.cuda.Device(device), _opus_stream(device):
         while True:
             try:
-                for path, pcm in decode_many(paths(), backend="cuda", output="numpy",
+                for path, pcm in decode_many(paths(), backend="cuda", output="cupy" if reader else "numpy",
                                              workers=workers, batch_size=batch_size):
                     destination, expected = pending.popleft()
                     if path != expected:
                         raise RuntimeError(f"Opus decoder returned {path} while expecting {expected}")
-                    destination[path] = pcm
+                    destination[path] = reader.take(pcm) if reader else pcm
                     yield
                 return
             except ValueError as error:

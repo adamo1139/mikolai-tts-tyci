@@ -6,6 +6,7 @@ import torch
 from .fft_blocks import centered_stft
 import torch.nn.functional as F
 
+from .resident_opus import PCMView
 from .audio import PreparedWave, read_wave, convert_wave
 
 
@@ -18,7 +19,10 @@ def load_prosody(path):
 def load_features(path, row, config, pcm=None, *, defer_resample=False):
     if path.suffix != ".npy":
         return torch.load(path, map_location="cpu", weights_only=True)
-    if (defer_resample and config.sample_rate == 24000 and isinstance(pcm, np.ndarray)
+    if isinstance(pcm, PCMView):
+        wave = pcm
+        key, samples = "pcm48", (pcm.length + 1) // 2
+    elif (defer_resample and config.sample_rate == 24000 and isinstance(pcm, np.ndarray)
             and pcm.dtype == np.int16 and (pcm.ndim == 1 or (pcm.ndim == 2 and pcm.shape[1] == 1))):
         # A decoder slice can own a much larger shared group. Cache just this clip.
         wave = torch.from_numpy(pcm.reshape(-1).copy())

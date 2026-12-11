@@ -17,6 +17,7 @@ import torch
 from torch.nn.utils.rnn import pad_sequence
 
 from .audio import convert_wave
+from .resident_opus import PCMView
 from .compact import load_features, batch_mel
 from .text import PHONE_IDS, SYMBOL_TO_ID, VOWELS, frontend_fingerprint
 
@@ -74,6 +75,8 @@ class PreparedClipCache:
                 return self.entries[index][0]
 
     def store(self, index, item):
+        if isinstance(item.get("pcm48"), PCMView):
+            return item  # the host LRU must never pin an entire decoder group
         size = sum(t.untyped_storage().nbytes() for t in item.values() if torch.is_tensor(t))
         with self.lock:
             if size <= self.budget and index not in self.entries:
@@ -227,7 +230,29 @@ def pad_batch(items):
         batch["mel"] = pad_sequence([x["mel"] for x in items], batch_first=True)
     else:
         config = next(x["mel_config"] for x in items if "mel_config" in x)
-    if all("pcm48" in item for item in items):
+    if any(isinstance(item.get("pcm48"), PCMView) for item in items):
+        groups = {}
+        host_pcm, host_rows, host_waves, wave_rows = [], [], [], []
+        offset = 0
+        for row, item in enumerate(items):
+            clip = item.get("pcm48")
+            if isinstance(clip, PCMView):
+                groups.setdefault(clip.group, []).append((row, clip.start, clip.length))
+            elif clip is not None:
+                host_pcm.append(clip)
+                host_rows.append((row, offset, clip.numel()))
+                offset += clip.numel()
+            else:
+                host_waves.append(item["wave"])
+                wave_rows.append(row)
+        sources = [(group, torch.tensor(rows)) for group, rows in groups.items()]
+        if host_rows:
+            sources.append((torch.cat(host_pcm), torch.tensor(host_rows)))
+        batch["pcm_sources"] = sources
+        if wave_rows:
+            batch["wave_rows"] = torch.tensor(wave_rows)
+            batch["host_waves"] = pad_sequence(host_waves, batch_first=True)
+    elif all("pcm48" in item for item in items):
         clips = [item["pcm48"] for item in items]
         batch["pcm48"] = torch.cat(clips)
         batch["pcm_offsets"] = torch.tensor(list(accumulate((clip.numel() for clip in clips), initial=0)))
@@ -248,8 +273,15 @@ def pad_batch(items):
 
 def finish_batch(padded, device):
     tensors, config = padded
-    batch = {key: value.to(device) for key, value in tensors.items()}
-    if "pcm48" in batch:
+    batch = {key: value.to(device) for key, value in tensors.items() if key != "pcm_sources"}
+    if "pcm_sources" in tensors:
+        from .opus_resample import resample_groups
+        width = batch["prosody"].shape[1] * config.hop
+        batch["wave"] = resample_groups(tensors["pcm_sources"], len(batch["frame_lengths"]), width, device)
+        if "wave_rows" in batch:
+            waves = batch.pop("host_waves")
+            batch["wave"].index_copy_(0, batch.pop("wave_rows"), torch.nn.functional.pad(waves, (0, width - waves.shape[1])))
+    elif "pcm48" in batch:
         from .opus_resample import resample
         width = batch["prosody"].shape[1] * config.hop
         batch["wave"] = resample(batch.pop("pcm48"), batch.pop("pcm_offsets"), width)

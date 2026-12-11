@@ -66,7 +66,7 @@ def plan_opus_batches(train, next_batch, batch_size, available, cache, fallback_
     return batches, states, ready, missing, paths, recovered
 
 
-def prepared_opus_stream(train, next_batch, steps, workers, cache, device, fallback_cache, batch_size, readers):
+def prepared_opus_stream(train, next_batch, steps, workers, cache, device, fallback_cache, batch_size, readers, resident_queue=None):
     """One sampler trajectory per rank, with sequential output and cross-group Opus prefetch."""
     from .audio import stream_opus
 
@@ -94,7 +94,7 @@ def prepared_opus_stream(train, next_batch, steps, workers, cache, device, fallb
 
         while plans or steps:
             first = plans[0] if plans else add_plan()
-            with closing(stream_opus(device, requests(first), fallback_cache, db, batch_size, readers)) as decoded:
+            with closing(stream_opus(device, requests(first), fallback_cache, db, batch_size, readers, resident_queue)) as decoded:
                 while plans:
                     batches, states, ready, missing, paths, waves = plans[0]
                     needs_decode = any(path not in waves for path in paths.values())
@@ -467,6 +467,7 @@ def main():
     parser.add_argument("--critic-bf16", action="store_true", help="Run CUDA discriminator convolutions in bfloat16")
     parser.add_argument("--opus-cuda", action="store_true", help="Decode compact training Opus in the per-rank prefetch queue")
     parser.add_argument("--fused-opus-resample", action="store_true", help="Resample compact mono Opus for 24 kHz training in one Triton kernel per batch")
+    parser.add_argument("--opus-resident-mib", type=int, default=0, help="Per-rank byte budget in MiB for retained decoder outputs (0 uses host PCM)")
     parser.add_argument("--prefetch-collate", action="store_true", help="Pad the next batch on a background CPU thread per rank")
     parser.add_argument("--opus-decode-batch", type=int, default=1024, choices=range(1, 2049), metavar="1..2048")
     parser.add_argument("--opus-read-workers", type=int, default=4)
@@ -490,6 +491,8 @@ def main():
         parser.error("use --gan-change-step and --gan-late-ratio together")
     if args.gan_change_step is not None and (args.gan_change_step < args.gan_start or args.gan_late_ratio < 0):
         parser.error("late GAN phase must start at or after --gan-start and its ratio must be non-negative")
+    if args.opus_resident_mib < 0 or (args.opus_resident_mib and not args.fused_opus_resample):
+        parser.error("--opus-resident-mib requires a nonnegative budget and --fused-opus-resample")
     if args.fused_opus_resample and not args.opus_cuda:
         parser.error("--fused-opus-resample requires --opus-cuda")
     if args.opus_cuda and (not args.no_cache or not args.loader_workers or torch.device(args.device).type != "cuda"):
@@ -547,6 +550,8 @@ def train_run(args, world, rank, resources):
     if time.time() >= deadline():
         raise SystemExit("the cloud budget deadline has passed (or is too close); not starting")
     c = Config.from_dict(json.loads(args.config.read_text())) if args.config else Config()
+    if args.opus_resident_mib and c.sample_rate != 24000:
+        raise ValueError("device-resident Opus requires 24 kHz training targets")
     torch.manual_seed(args.seed)
     torch.backends.cuda.matmul.allow_tf32 = True
     torch.backends.cudnn.allow_tf32 = True
@@ -718,6 +723,11 @@ def train_run(args, world, rank, resources):
     clip_cache = PreparedClipCache(train, args.clip_cache_mib * 2**20) if args.clip_cache_mib else None
     samples = train if clip_cache is None else clip_cache
 
+    resident = None
+    if args.opus_resident_mib:
+        from .resident_opus import ResidentQueue
+        resident = ResidentQueue(args.opus_resident_mib * 2**20)
+        resources.callback(resident.close)
     decoder = resources.enter_context(ThreadPoolExecutor(1)) if args.opus_cuda else None
     from .audio import OpusFallbackCache
     fallback_cache = OpusFallbackCache(train.root, c) if decoder else None
@@ -731,7 +741,7 @@ def train_run(args, world, rank, resources):
         if rank == 0:
             print(f"Opus CUDA per rank: batch_size={args.opus_decode_batch}, read_workers={args.opus_read_workers}, continuous input", flush=True)
         opus_batches = prepared_opus_stream(train, next_batch, args.steps - step, loader, clip_cache, device_index,
-                                      fallback_cache, args.opus_decode_batch, args.opus_read_workers)
+                                      fallback_cache, args.opus_decode_batch, args.opus_read_workers, resident)
         # SQLite and the CuPy stream context belong to this executor's thread.
         resources.callback(lambda: decoder.submit(opus_batches.close).result())
 
@@ -819,6 +829,9 @@ def train_run(args, world, rank, resources):
         if pad_worker:
             metrics["padded_batch_ready_fraction"] = float(padded_ready)
         metrics["data_wait_seconds"] = data_wait
+        if resident is not None:
+            metrics["opus_resident_peak_mib"] = resident.peak_bytes / 2**20
+            metrics["opus_resident_fraction"] = resident.resident_clips / max(1, resident.resident_clips + resident.spilled_clips)
         if clip_cache is not None:
             metrics["clip_cache_hit_fraction"], metrics["clip_cache_gib"] = clip_cache.stats()
         step += 1
