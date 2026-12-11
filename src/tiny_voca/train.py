@@ -656,7 +656,10 @@ def train_run(args, world, rank, resources):
         wait_start = time.monotonic()
         if loader:
             job, position, committed_sampler = pending.popleft()
+            batch_ready = job.done() if decoder else all(future.done() for future in job)
+            result_start = time.monotonic()
             items = job.result()[position] if decoder else [future.result() for future in job]
+            result_seconds = time.monotonic() - result_start
             fill_queue(step + 1)
         else:
             items = [samples[pool[i]] for i in sampler.next()]
@@ -667,6 +670,9 @@ def train_run(args, world, rank, resources):
         if args.profile_steps:
             metrics["profile_collate_host_seconds"] = compute_start - wait_start - data_wait
             metrics["profile_optimize_seconds"] = time.monotonic() - compute_start
+        if loader:
+            metrics["prefetch_ready_fraction"] = float(batch_ready)
+            metrics["prefetch_result_seconds"] = result_seconds
         metrics["data_wait_seconds"] = data_wait
         if clip_cache is not None:
             metrics["clip_cache_hit_fraction"], metrics["clip_cache_gib"] = clip_cache.stats()
