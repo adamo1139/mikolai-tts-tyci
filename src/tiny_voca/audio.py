@@ -1,3 +1,4 @@
+from collections import deque
 from contextlib import closing
 from dataclasses import dataclass
 from functools import lru_cache
@@ -86,28 +87,42 @@ def _opus_stream(device):
         return cupy.cuda.Stream(non_blocking=True)
 
 
-def decode_opus(device, paths, batch_size, cache, *, checked=False):
+def stream_opus(device, requests, cache, db, batch_size, workers):
+    """Fill destination dictionaries as decode_many consumes its lazy input."""
     import cupy
     from opus_gpu import decode_many
-    with closing(cache.connect()) as db, cupy.cuda.Device(device), _opus_stream(device):
-        decoded = {} if checked else cache.lookup(db, paths)
-        remaining = [p for p in paths if p not in decoded]
-        while remaining:
+
+    pending = deque()
+
+    def paths():
+        # A failed Ogg may have invalidated both the current and prefetched group.
+        for _, path in list(pending):
+            yield path
+        for destination, path in requests:
+            pending.append((destination, path))
+            yield path
+
+    with cupy.cuda.Device(device), _opus_stream(device):
+        while True:
             try:
-                # Share a short tail with the preceding batch (e.g. 257 -> 129 + 128).
-                batches = math.ceil(len(remaining) / batch_size)
-                base, extra = divmod(len(remaining), batches)
-                offset = 0
-                for i in range(batches):
-                    end = offset + base + (i < extra)
-                    decoded.update(decode_many(remaining[offset:end], backend="cuda", output="numpy",
-                                               workers=1, batch_size=batch_size))
-                    offset = end
-                break
+                for path, pcm in decode_many(paths(), backend="cuda", output="numpy",
+                                             workers=workers, batch_size=batch_size):
+                    destination, expected = pending.popleft()
+                    if path != expected:
+                        raise RuntimeError(f"Opus decoder returned {path} while expecting {expected}")
+                    destination[path] = pcm
+                    yield
+                return
             except ValueError as error:
-                bad = next((p for p in remaining if str(error).startswith(f"{p}: ")), None)
+                bad = next((p for _, p in pending if str(error).startswith(f"{p}: ")), None)
                 if bad is None:
                     raise
-                decoded[bad] = cache.recover(db, bad, error)
-                remaining = [p for p in remaining if p not in decoded]
-        return [(p, decoded[p]) for p in paths]
+                wave = cache.recover(db, bad, error)
+                retry = deque()
+                for destination, path in pending:
+                    if path == bad:
+                        destination[path] = wave
+                    else:
+                        retry.append((destination, path))
+                pending = retry
+                yield

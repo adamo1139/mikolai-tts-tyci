@@ -9,7 +9,7 @@ downloads and no infrastructure management happen here.
 import argparse
 from collections import defaultdict, deque
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, nullcontext
+from contextlib import ExitStack, closing, nullcontext
 import uuid
 import io
 import json
@@ -33,13 +33,15 @@ WEIGHTS = {"duration": 1.0, "pause": 1.0, "pitch": 2.0, "pitch_spread": 2.0, "vo
 SEMITONES = 12 / math.log(2)
 
 
-def plan_opus_batches(train, next_batch, count, available, cache, fallback_cache, db):
+def plan_opus_batches(train, next_batch, batch_size, available, cache, fallback_cache, db):
     batches, states, ready, missing, paths = [], [], {}, set(), {}
     queued, recovered = set(), {}
+    sampled = 0
     while len(batches) < available:
         batch, state = next_batch()
         batches.append(batch)
         states.append(state)
+        sampled += len(batch)
         new_paths = set()
         for index in batch:
             if index in ready or index in missing:
@@ -58,26 +60,65 @@ def plan_opus_batches(train, next_batch, count, available, cache, fallback_cache
         new_paths.difference_update(queued, recovered)
         recovered.update(fallback_cache.lookup(db, list(new_paths)))
         queued.update(new_paths.difference(recovered))
-        if len(batches) >= count and (not queued or len(queued) >= 128):
+        if not queued or len(queued) >= batch_size or sampled >= 2 * batch_size:
             break
     return batches, states, ready, missing, paths, recovered
 
 
-def prepare_opus_batches(train, batches, workers, cache, device, fallback_cache, ready, missing, paths, recovered):
-    from .audio import decode_opus
+def prepared_opus_stream(train, next_batch, steps, workers, cache, device, fallback_cache, batch_size, readers):
+    """One sampler trajectory per rank, with sequential output and cross-group Opus prefetch."""
+    from .audio import stream_opus
 
-    unique_paths = list(dict.fromkeys(p for p in paths.values() if p not in recovered))
-    decoded = recovered
-    if unique_paths:
-        decoded.update(decode_opus(device, unique_paths, 256, fallback_cache, checked=True))
+    plans = deque()
+    with closing(fallback_cache.connect()) as db:
+        def add_plan():
+            nonlocal steps
+            plan = plan_opus_batches(train, next_batch, batch_size, steps, cache, fallback_cache, db)
+            steps -= len(plan[0])
+            plans.append(plan)
+            return plan
 
-    def prepare(index):
-        pcm = decoded[paths[index]] if index in paths else None
-        item = train.prepare_item(index, pcm)
-        return cache.store(index, item) if cache is not None else item
+        def requests(first):
+            plan = first
+            while True:
+                paths, waves = plan[-2:]
+                needed = dict.fromkeys(path for path in paths.values() if path not in waves)
+                if not needed:
+                    return  # Drain cached batches without unbounded sampler lookahead.
+                for path in needed:
+                    yield waves, path
+                if not steps:
+                    return
+                plan = add_plan()
 
-    ready.update(zip(missing, workers.map(prepare, missing)))
-    return [[ready[i] for i in batch] for batch in batches]
+        while plans or steps:
+            first = plans[0] if plans else add_plan()
+            with closing(stream_opus(device, requests(first), fallback_cache, db, batch_size, readers)) as decoded:
+                while plans:
+                    batches, states, ready, missing, paths, waves = plans[0]
+                    needs_decode = any(path not in waves for path in paths.values())
+
+                    def prepare(index):
+                        pcm = waves[paths[index]] if index in paths else None
+                        item = train.prepare_item(index, pcm)
+                        return cache.store(index, item) if cache is not None else item
+
+                    for batch, state in zip(batches, states):
+                        needed = [i for i in dict.fromkeys(batch) if i in missing]
+                        for index in needed:
+                            if index in paths:
+                                while paths[index] not in waves:
+                                    next(decoded)
+                        ready.update(zip(needed, workers.map(prepare, needed)))
+                        missing.difference_update(needed)
+                        yield [ready[i] for i in batch], state
+                    waves.clear()
+                    ready.clear()
+                    plans.popleft()
+                    if not plans and steps and needs_decode:
+                        # Advance across an exact launch boundary if the backend did
+                        # not request the next group before yielding the last PCM.
+                        next(decoded, None)
 
 
 def masked_std(value, mask):
@@ -412,6 +453,8 @@ def main():
     parser.add_argument("--critic-bf16", action="store_true", help="Run CUDA discriminator convolutions in bfloat16")
     parser.add_argument("--opus-cuda", action="store_true", help="Decode compact training Opus in the per-rank prefetch queue")
     parser.add_argument("--prefetch-collate", action="store_true", help="Pad the next batch on a background CPU thread per rank")
+    parser.add_argument("--opus-decode-batch", type=int, default=1024, choices=range(1, 2049), metavar="1..2048")
+    parser.add_argument("--opus-read-workers", type=int, default=4)
     parser.add_argument("--prefetch-batches", type=int, default=1, help="Prepared batches ahead per rank")
     parser.add_argument("--clip-cache-mib", type=int, default=0, help="Bounded prepared clip cache per rank with --no-cache")
     parser.add_argument("--loader-workers", type=int, default=0,
@@ -434,6 +477,8 @@ def main():
         parser.error("late GAN phase must start at or after --gan-start and its ratio must be non-negative")
     if args.opus_cuda and (not args.no_cache or not args.loader_workers or torch.device(args.device).type != "cuda"):
         parser.error("--opus-cuda needs CUDA, --no-cache and positive --loader-workers")
+    if args.opus_read_workers < 1:
+        parser.error("--opus-read-workers must be positive")
     if args.prefetch_collate and args.loader_workers < 1:
         parser.error("--prefetch-collate requires positive --loader-workers")
     if args.prefetch_batches < 1 or (args.prefetch_batches > 1 and not args.loader_workers):
@@ -654,51 +699,46 @@ def train_run(args, world, rank, resources):
     from .audio import OpusFallbackCache
     fallback_cache = OpusFallbackCache(train.root, c) if decoder else None
     device_index = torch.cuda.current_device() if decoder else None
-    group_size = max(1, args.prefetch_batches // 2) if decoder else 1
     pending = deque()
-    plan_db = fallback_cache.connect() if decoder else None
-    if plan_db is not None:
-        resources.callback(plan_db.close)
 
     def next_batch():
         return [pool[i] for i in sampler.next()], sampler.state()
 
+    if decoder:
+        if rank == 0:
+            print(f"Opus CUDA per rank: batch_size={args.opus_decode_batch}, read_workers={args.opus_read_workers}, continuous input", flush=True)
+        stream = prepared_opus_stream(train, next_batch, args.steps - step, loader, clip_cache, device_index,
+                                      fallback_cache, args.opus_decode_batch, args.opus_read_workers)
+        # SQLite and the CuPy stream context belong to this executor's thread.
+        resources.callback(lambda: decoder.submit(stream.close).result())
+
     def fill_queue(consumed_step):
         target = min(args.prefetch_batches, args.steps - consumed_step)
         while len(pending) < target:
-            count = min(group_size, target - len(pending))
-            if pending and count < group_size:
-                break
             if decoder:
-                available = args.steps - consumed_step - len(pending)
-                batches, states, *plan = plan_opus_batches(train, next_batch, count, available,
-                                                           clip_cache, fallback_cache, plan_db)
-                group = decoder.submit(prepare_opus_batches, train, batches, loader, clip_cache,
-                                       device_index, fallback_cache, *plan)
-                pending.extend((group, i, state) for i, state in enumerate(states))
+                pending.append((decoder.submit(next, stream), None))
             else:
                 batch, state = next_batch()
-                futures = [loader.submit(samples.__getitem__, i) for i in batch]
-                pending.append((futures, None, state))
+                pending.append(([loader.submit(samples.__getitem__, i) for i in batch], state))
 
-    def resolve_items(job, position):
-        if position is not None:
-            return job.result()[position]
+    def resolve_items(job):
+        if decoder:
+            return job.result()[0]
         return [future.result() for future in job]
 
     # Only the process launched under Nsight Systems enables these annotations.
     nsight = os.environ.get("TYCI_NSYS_TRACE") == "1"
     trace_range = torch.cuda.nvtx.range if nsight else lambda name: nullcontext()
 
-    def pad_pending(job, position):
-        items = resolve_items(job, position)
+    def pad_pending(job):
+        items = resolve_items(job)
         with trace_range("pad_next_batch_cpu"):
             return pad_batch(items)
 
     pad_worker = resources.enter_context(ThreadPoolExecutor(1)) if args.prefetch_collate else None
     if loader:
         fill_queue(step)
-    next_padded = pad_worker.submit(pad_pending, *pending[0][:2]) if pad_worker and pending else None
+    next_padded = pad_worker.submit(pad_pending, pending[0][0]) if pad_worker and pending else None
     profile_start = step + 10
     profiler = None
     stop_requested = False
@@ -716,7 +756,7 @@ def train_run(args, world, rank, resources):
             profiler.start()
         wait_start = time.monotonic()
         if loader:
-            job, position, committed_sampler = pending.popleft()
+            job, committed_sampler = pending.popleft()
             batch_ready = job.done() if decoder else all(future.done() for future in job)
             result_start = time.monotonic()
             if pad_worker:
@@ -724,11 +764,13 @@ def train_run(args, world, rank, resources):
                 with trace_range("wait_for_padded_batch"):
                     padded = next_padded.result()
             else:
-                items = resolve_items(job, position)
+                items = resolve_items(job)
+            if decoder:
+                committed_sampler = job.result()[1]
             result_seconds = time.monotonic() - result_start
             fill_queue(step + 1)
             if pad_worker:
-                next_padded = pad_worker.submit(pad_pending, *pending[0][:2]) if pending else None
+                next_padded = pad_worker.submit(pad_pending, pending[0][0]) if pending else None
         else:
             items = [samples[pool[i]] for i in sampler.next()]
         data_wait = time.monotonic() - wait_start
