@@ -265,6 +265,39 @@ class ModelTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, message):
                     load_model(path)
 
+    def test_no_gan_resume_crosses_original_boundary_without_reset(self):
+        from tiny_voca import train
+
+        config = small_config()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "config.json").write_text(json.dumps(config.to_dict()))
+            argv = ["train", "--train", str(write_annotations(root, config, "train")),
+                    "--validation", str(write_annotations(root, config, "validation")),
+                    "--config", str(root / "config.json"), "--device", "cpu", "--save-every", "1",
+                    "--batch-frames", "200", "--max-batch", "2"]
+
+            def run(name, steps, *options):
+                out = root / name
+                with patch.object(sys, "argv", argv + ["--output", str(out), "--steps", str(steps), *options]):
+                    train.main()
+                return torch.load(out / "last.pt", weights_only=True)
+
+            expected = run("control", 4, "--gan-start", "10")
+            original = run("extended", 1, "--gan-start", "2", "--gan-ratio", "0.5", "--gan-ramp", "1")
+            resume = ["--resume", str(root / "extended/last.pt"), "--no-gan"]
+            with patch.object(train, "Discriminators", side_effect=AssertionError("unexpected discriminator")):
+                with self.assertRaisesRegex(ValueError, "recipe or dataset mismatch"):
+                    run("extended", 3, *resume, "--learning-rate", "0.1")
+                run("extended", 3, *resume)
+                result = run("extended", 4, *resume)
+            self.assertIsNone(result["recipe"]["gan_start"])
+            for key in ("system", "optimizer", "sampler", "torch_rng"):
+                torch.testing.assert_close(result[key], expected[key], rtol=0, atol=0)
+            for key in ("critics", "critic_optimizer"):
+                torch.testing.assert_close(result[key], original[key], rtol=0, atol=0)
+            self.assertNotIn('"discriminator"', (root / "extended/metrics.jsonl").read_text())
+
     def test_listening_schedule_on_resume(self):
         from tiny_voca import train
 

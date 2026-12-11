@@ -246,12 +246,12 @@ def optimize_step(system, critics, optimizer, critic_optimizer, batch, step, rec
     start = (recipe.get("branched_from") or {}).get("step", 0)
     for group in optimizer.param_groups:
         group["lr"] = learning_rate(step, recipe["learning_rate"], recipe["warmup"], recipe["lr_half_life"], start)
-    for group in critic_optimizer.param_groups:
-        group["lr"] = learning_rate(step, recipe["learning_rate"], 1, recipe["lr_half_life"], start)
     optimizer.zero_grad(set_to_none=True)
     probability = teacher_probability(step, recipe["teacher_hold"], recipe["teacher_ramp"], recipe["teacher_final"], recipe.get("teacher_until"))
     loss, metrics, auxiliary = system.objective(batch, probability, weights, validated=metric_window is not None)
-    if step >= recipe["gan_start"]:
+    if recipe["gan_start"] is not None and step >= recipe["gan_start"]:
+        for group in critic_optimizer.param_groups:
+            group["lr"] = learning_rate(step, recipe["learning_rate"], 1, recipe["lr_half_life"], start)
         wave = auxiliary["wave"]
         fake, real, index = crops(wave, batch["wave"], batch["frame_lengths"] * system.model.config.hop, recipe["crop_samples"], recipe["crops"])
         critic_optimizer.zero_grad(set_to_none=True)
@@ -441,7 +441,10 @@ def main():
     parser.add_argument("--lr-half-life", type=float, default=100000, help="Steps per LR halving; 0 keeps the peak LR after warm-up")
     parser.add_argument("--grad-clip", type=float, default=10.0)
     parser.add_argument("--weights", type=json.loads, default={}, help="JSON overrides for the loss weights, e.g. '{\"mel\": 5}'")
-    parser.add_argument("--gan-start", type=int, default=8000)
+    gan = parser.add_mutually_exclusive_group()
+    gan.add_argument("--gan-start", type=int, default=8000)
+    gan.add_argument("--no-gan", action="store_true",
+                     help="Disable the discriminators entirely, including when extending a pre-GAN checkpoint")
     parser.add_argument("--gan-ratio", type=float, default=0.7, help="Adversarial gradient as a fraction of the reconstruction gradient at the waveform")
     parser.add_argument("--gan-change-step", type=int, help="Global completed steps before switching to the late GAN ratio")
     parser.add_argument("--gan-late-ratio", type=float, help="GAN gradient ratio after --gan-change-step")
@@ -509,6 +512,11 @@ def main():
         parser.error("--teacher-until must be non-negative")
     if (args.gan_change_step is None) != (args.gan_late_ratio is None):
         parser.error("use --gan-change-step and --gan-late-ratio together")
+    if args.no_gan:
+        if args.gan_change_step is not None:
+            parser.error("--no-gan cannot be combined with a late GAN phase")
+        args.gan_start = None
+        args.gan_ratio = 0.0
     if args.gan_change_step is not None and (args.gan_change_step < args.gan_start or args.gan_late_ratio < 0):
         parser.error("late GAN phase must start at or after --gan-start and its ratio must be non-negative")
     if args.opus_resident_mib < 0 or (args.opus_resident_mib and not args.fused_opus_resample):
@@ -591,7 +599,8 @@ def train_run(args, world, rank, resources):
             validation.preload(validation_indices)
     if (args.amp_bf16 or args.critic_bf16) and (torch.device(args.device).type != "cuda" or not torch.cuda.is_bf16_supported()):
         raise ValueError("BF16 training requires a CUDA device with bfloat16 support")
-    system, critics = TrainingSystem(c, amp_bf16=args.amp_bf16).to(args.device), Discriminators(bf16=args.critic_bf16).to(args.device)
+    system = TrainingSystem(c, amp_bf16=args.amp_bf16).to(args.device)
+    critics = None if args.no_gan else Discriminators(bf16=args.critic_bf16).to(args.device)
     if args.compile_rope:
         compiled_rotate = torch.compile(rotate_qk, fullgraph=True, dynamic=True)
         for layer in system.model.modules():
@@ -601,7 +610,10 @@ def train_run(args, world, rank, resources):
     if count > 5_000_000:
         raise ValueError(f"inference parameter budget exceeded: {count:,}")
     optimizer = torch.optim.AdamW(system.parameters(), lr=args.learning_rate, betas=(0.8, 0.99), weight_decay=0.01)
-    critic_optimizer = torch.optim.AdamW(critics.parameters(), lr=args.learning_rate, betas=(0.8, 0.99), weight_decay=0.0)
+    critic_optimizer = None
+    saved_critics = saved_critic_optimizer = None
+    if critics is not None:
+        critic_optimizer = torch.optim.AdamW(critics.parameters(), lr=args.learning_rate, betas=(0.8, 0.99), weight_decay=0.0)
     sampler = BucketSampler([train.lengths[i] for i in pool], args.batch_frames, args.max_batch, args.seed + rank)
     fingerprints = [train.fingerprint, validation.fingerprint]
     recipe = {key: getattr(args, key) for key in ("batch_frames", "max_batch", "learning_rate", "warmup", "lr_half_life", "grad_clip",
@@ -634,16 +646,28 @@ def train_run(args, world, rank, resources):
         state = torch.load(args.resume, map_location="cpu", weights_only=True)
         compatible(state, "resumed")
         recipe["branched_from"] = state["recipe"].get("branched_from")
-        if state["datasets"] != fingerprints or state["recipe"] != recipe:
+        previous = state["recipe"]
+        if args.no_gan and previous["gan_start"] is not None and state["step"] <= previous["gan_start"]:
+            # Only cancel a future phase. All settings used so far must match.
+            previous = previous.copy()
+            for key in ("gan_start", "gan_ratio", "gan_ramp", "gan_scale_max", "feature_matching", "crop_samples", "crops"):
+                previous[key] = recipe[key]
+            previous.pop("gan_change_step", None)
+            previous.pop("gan_late_ratio", None)
+        if state["datasets"] != fingerprints or previous != recipe:
             raise ValueError("resume recipe or dataset mismatch (use --init-from to branch a new run with a changed recipe)")
         system.load_state_dict(state["system"])
-        critics.load_state_dict(state["critics"])
         if world > 1 and rank:
             local = torch.load(io.BytesIO(state["workers"][rank - 1]), map_location="cpu", weights_only=True)
             state.update(local)
             del local
         optimizer.load_state_dict(state["optimizer"])
-        critic_optimizer.load_state_dict(state["critic_optimizer"])
+        if critics is None:
+            # Preserve any existing state on the host without constructing a GAN.
+            saved_critics, saved_critic_optimizer = state["critics"], state["critic_optimizer"]
+        else:
+            critics.load_state_dict(state["critics"])
+            critic_optimizer.load_state_dict(state["critic_optimizer"])
         sampler.load_state(state["sampler"])
         torch.set_rng_state(state["torch_rng"].cpu())
         if str(args.device).startswith("cuda") and state["cuda_rng"] is not None:
@@ -664,7 +688,8 @@ def train_run(args, world, rank, resources):
         # Critics that have already been trained are taken over, otherwise a branch
         # in the adversarial phase would hand full-strength gradients from untrained
         # critics to the generator. Optimizer moments are kept when no tensor changed.
-        loaded["critics"] = step > state["recipe"]["gan_start"]
+        old_start = state["recipe"]["gan_start"]
+        loaded["critics"] = critics is not None and old_start is not None and step > old_start
         if loaded["critics"]:
             critics.load_state_dict(state["critics"])
             critic_optimizer.load_state_dict(state["critic_optimizer"])
@@ -705,7 +730,8 @@ def train_run(args, world, rank, resources):
         (args.output / "recipe.json").write_text(json.dumps({**recipe, "annotation": train.annotation, "frontend": frontend_fingerprint(),
                                                              "train_utterances": len(pool), "datasets": fingerprints}, indent=2) + "\n")
         print(json.dumps({"inference_parameters": count, "training_only_parameters": sum(p.numel() for p in system.mel_head.parameters())
-                          + sum(p.numel() for p in critics.parameters()), "train_utterances": len(pool), "start_step": step,
+                          + (sum(p.numel() for p in critics.parameters()) if critics is not None else 0),
+                          "train_utterances": len(pool), "start_step": step, "gan_start": args.gan_start,
                           "sample_every": args.sample_every if args.wandb else None,
                           "fft_block_rows": args.fft_block_rows, "compile_rope": args.compile_rope, "amp_bf16": args.amp_bf16, "branched": bool(args.init_from), "resumed": bool(args.resume)}), flush=True)
     start = time.monotonic()
@@ -717,7 +743,8 @@ def train_run(args, world, rank, resources):
         cuda_rng = None
         if str(args.device).startswith("cuda"):
             cuda_rng = torch.cuda.get_rng_state(args.device) if world > 1 else torch.cuda.get_rng_state_all()
-        local = {"optimizer": optimizer.state_dict(), "critic_optimizer": critic_optimizer.state_dict(),
+        local = {"optimizer": optimizer.state_dict(),
+                 "critic_optimizer": critic_optimizer.state_dict() if critic_optimizer is not None else saved_critic_optimizer,
                  "sampler": sampler.state() if committed_sampler is None else committed_sampler, "torch_rng": torch.get_rng_state(), "cuda_rng": cuda_rng}
         workers = []
         if world > 1:
@@ -731,7 +758,8 @@ def train_run(args, world, rank, resources):
             workers = gathered[1:]
         return {"format_version": CHECKPOINT_FORMAT, "config": c.to_dict(), "frontend": frontend_fingerprint(),
                 "annotation": train.annotation, "step": step, "datasets": fingerprints, "recipe": recipe,
-                "system": system.state_dict(), "critics": critics.state_dict(), "workers": workers, **local}
+                "system": system.state_dict(), "critics": critics.state_dict() if critics is not None else saved_critics,
+                "workers": workers, **local}
     if step == args.gan_start and not args.resume:
         state = snapshot()
         if rank == 0:
@@ -884,7 +912,7 @@ def train_run(args, world, rank, resources):
         save = scheduled_save or should_stop
         if world > 1 and (step % args.avg_every == 0 or save):
             average_parameters(system, world)
-            if step > args.gan_start:
+            if critics is not None and step > args.gan_start:
                 average_parameters(critics, world)
         if profiler is not None and (step >= profile_start + args.profile_steps or should_stop):
             profiler.stop()
