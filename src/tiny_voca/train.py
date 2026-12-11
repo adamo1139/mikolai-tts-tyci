@@ -136,7 +136,7 @@ class TrainingSystem(nn.Module):
         self.mel_head = nn.Linear(config.channels, config.n_mels)   # auxiliary, not exported
         self.spectral = SpectralLoss(config.sample_rate)
 
-    def objective(self, batch, teacher_probability, weights=WEIGHTS, random_phase=True):
+    def objective(self, batch, teacher_probability, weights=WEIGHTS, random_phase=True, *, validated=False):
         """Loss on full utterances. Returns ``(loss, terms, auxiliary)``.
 
         ``teacher_probability`` is the per-utterance chance that the acoustic
@@ -147,7 +147,7 @@ class TrainingSystem(nn.Module):
         """
         m, c = self.model, self.model.config
         with torch.autocast("cuda", dtype=torch.bfloat16, enabled=self.amp_bf16 and self.training):
-            hidden, token_mask = m.encode(batch["tokens"], batch["stress"], batch["token_lengths"], batch["speakers"])
+            hidden, token_mask = m.encode(batch["tokens"], batch["stress"], batch["token_lengths"], batch["speakers"], validated=validated)
             output = m.duration(hidden, token_mask).float()
         # Length is learned only where a token has frames; whether a pause-capable
         # token has any is a separate yes/no target.
@@ -156,8 +156,9 @@ class TrainingSystem(nn.Module):
         pausable = token_mask & ~m.phone_tokens[batch["tokens"]]
         pause = masked_mean(F.binary_cross_entropy_with_logits(output[..., 1], present.float(), reduction="none"), pausable)
         with torch.autocast("cuda", dtype=torch.bfloat16, enabled=self.amp_bf16 and self.training):
-            frames, frame_mask, lengths = m.expand(hidden, batch["durations"], token_mask, batch["speakers"])
-        if not torch.equal(lengths, batch["frame_lengths"]):
+            frames, frame_mask, lengths = m.expand(hidden, batch["durations"], token_mask, batch["speakers"],
+                                                validated_size=batch["prosody"].shape[1] if validated else None)
+        if not validated and not torch.equal(lengths, batch["frame_lengths"]):
             raise ValueError("durations do not sum to the acoustic frame count")
         with torch.autocast("cuda", dtype=torch.bfloat16, enabled=self.amp_bf16 and self.training):
             prosody_hidden, prediction = m.predict_prosody(frames, frame_mask)
@@ -229,7 +230,7 @@ def teacher_probability(step, hold, ramp, final, until=None):
     return 1.0 if step < hold else max(final, 1.0 - (1.0 - final) * (step - hold) / max(ramp, 1))
 
 
-def optimize_step(system, critics, optimizer, critic_optimizer, batch, step, recipe):
+def optimize_step(system, critics, optimizer, critic_optimizer, batch, step, recipe, *, metric_window=None):
     weights = recipe["weights"]
     start = (recipe.get("branched_from") or {}).get("step", 0)
     for group in optimizer.param_groups:
@@ -238,7 +239,7 @@ def optimize_step(system, critics, optimizer, critic_optimizer, batch, step, rec
         group["lr"] = learning_rate(step, recipe["learning_rate"], 1, recipe["lr_half_life"], start)
     optimizer.zero_grad(set_to_none=True)
     probability = teacher_probability(step, recipe["teacher_hold"], recipe["teacher_ramp"], recipe["teacher_final"], recipe.get("teacher_until"))
-    loss, metrics, auxiliary = system.objective(batch, probability, weights)
+    loss, metrics, auxiliary = system.objective(batch, probability, weights, validated=metric_window is not None)
     if step >= recipe["gan_start"]:
         wave = auxiliary["wave"]
         fake, real, index = crops(wave, batch["wave"], batch["frame_lengths"] * system.model.config.hop, recipe["crop_samples"], recipe["crops"])
@@ -284,7 +285,16 @@ def optimize_step(system, critics, optimizer, critic_optimizer, batch, step, rec
     grad = nn.utils.clip_grad_norm_(system.parameters(), recipe["grad_clip"], error_if_nonfinite=True)
     optimizer.step()
     metrics.update(loss=loss.detach(), grad_norm=grad, frames=batch["frame_lengths"].sum())
-    values = torch.stack([value.detach() for value in metrics.values()]).tolist()
+    packed = torch.stack([value.detach() for value in metrics.values()])
+    if metric_window is not None:
+        # Keep the original metric order and sum in double precision like Python.
+        keys = tuple(metrics)
+        if keys in metric_window:
+            metric_window[keys].add_(packed)
+        else:
+            metric_window[keys] = packed.double()
+        return {"utterances": len(batch["frame_lengths"])}
+    values = packed.tolist()
     result = dict(zip(metrics, values))
     result["frames"] = int(result["frames"])
     result["utterances"] = len(batch["frame_lengths"])
@@ -692,6 +702,7 @@ def train_run(args, world, rank, resources):
         if rank == 0:
             atomic_save(state, args.output / f"step-{step:08d}.pt")
     window, window_steps, window_start = defaultdict(float), 0, time.monotonic()
+    metric_window = {}
     thermostat = Thermostat(args.max_temp, log=lambda message: print(json.dumps({"thermal": message}, ensure_ascii=False), flush=True))
     loader = resources.enter_context(ThreadPoolExecutor(args.loader_workers)) if args.loader_workers else None
 
@@ -783,7 +794,7 @@ def train_run(args, world, rank, resources):
             del padded
         compute_start = time.monotonic()
         with trace_range("optimize_step"):
-            metrics = optimize_step(system, critics, optimizer, critic_optimizer, batch, step, recipe)
+            metrics = optimize_step(system, critics, optimizer, critic_optimizer, batch, step, recipe, metric_window=metric_window)
         if args.profile_steps:
             metrics["profile_collate_host_seconds"] = compute_start - wait_start - data_wait
             metrics["profile_optimize_seconds"] = time.monotonic() - compute_start
@@ -842,17 +853,23 @@ def train_run(args, world, rank, resources):
                                       optimize=window["profile_optimize_seconds"], last_sync=now-sync_start)
                 with (args.output / f"profile-rank-{rank}.jsonl").open("a") as stream:
                     stream.write(json.dumps(profile_record) + "\n")
-            record = {key: (value if key in ("frames", "utterances") else value / window_steps) for key, value in window.items()}
-            record.update(step=step, elapsed_seconds=elapsed, steps_per_second=window_steps / max(seconds, 1e-9),
-                          audio_seconds_per_second=window["frames"] * c.hop / c.sample_rate / max(seconds, 1e-9),
-                          learning_rate=optimizer.param_groups[0]["lr"])
+            # Schema may gain GAN metrics halfway through a reporting window.
+            device_sums = {}
+            for keys, values in metric_window.items():
+                for key, value in zip(keys, values.unbind()):
+                    device_sums[key] = device_sums[key] + value if key in device_sums else value
+            metric_window.clear()
+            names = sorted(device_sums)
+            host_names = sorted(window)
+            totals = torch.cat((torch.stack([device_sums[key] for key in names]),
+                                torch.tensor([window[key] for key in host_names], dtype=torch.float64, device=args.device)))
             if world > 1:
-                names = sorted(window)
-                totals = torch.tensor([window[name] for name in names], dtype=torch.float64, device=args.device)
                 dist.all_reduce(totals)
-                for name, value in zip(names, totals.tolist()):
-                    record[name] = value if name in ("frames", "utterances") else value / (world * window_steps)
-                record["audio_seconds_per_second"] = record["frames"] * c.hop / c.sample_rate / max(seconds, 1e-9)
+            record = {key: value if key in ("frames", "utterances") else value / (world * window_steps)
+                      for key, value in zip(names + host_names, totals.tolist())}
+            record.update(step=step, elapsed_seconds=elapsed, steps_per_second=window_steps / max(seconds, 1e-9),
+                          audio_seconds_per_second=record["frames"] * c.hop / c.sample_rate / max(seconds, 1e-9),
+                          learning_rate=optimizer.param_groups[0]["lr"])
             if save and rank == 0:
                 record.update(validate(system, validation, validation_indices, args.device, recipe["weights"]))
             if save:

@@ -271,26 +271,26 @@ class TinyVoca(nn.Module):
         vowels[[SYMBOL_TO_ID[v] for v in VOWELS]] = True
         self.register_buffer("vowel_tokens", vowels, persistent=False)
 
-    def encode(self, tokens, stress, lengths, speakers):
+    def encode(self, tokens, stress, lengths, speakers, *, validated=False):
         if tokens.ndim != 2 or stress.shape != tokens.shape or lengths.shape != (tokens.shape[0],) or speakers.shape != lengths.shape:
             raise ValueError("expected tokens[B,N], stress[B,N], lengths[B], speakers[B]")
-        if tokens.shape[1] > self.config.max_tokens or bool((lengths < 1).any()) or bool((lengths > tokens.shape[1]).any()):
+        if tokens.shape[1] > self.config.max_tokens or (not validated and (bool((lengths < 1).any()) or bool((lengths > tokens.shape[1]).any()))):
             raise ValueError("invalid token length")
         mask = length_mask(lengths, tokens.shape[1])
         x = (self.tokens(tokens) + self.stress(stress) + self.voices(speakers)[:, None]) * mask[..., None]
         return self.encoder(x, mask), mask
 
-    def expand(self, hidden, durations, token_mask, speakers):
+    def expand(self, hidden, durations, token_mask, speakers, *, validated_size=None):
         """Repeat token states by integer durations (zero is allowed for pause
         tokens) and add each frame's position inside its token."""
-        if durations.shape != token_mask.shape or bool((durations < 0).any()) or bool((durations[~token_mask] != 0).any()):
+        if durations.shape != token_mask.shape or (validated_size is None and (bool((durations < 0).any()) or bool((durations[~token_mask] != 0).any()))):
             raise ValueError("invalid durations")
         lengths = durations.sum(1)
-        if bool((lengths < 1).any()):
+        if validated_size is None and bool((lengths < 1).any()):
             raise ValueError("utterance has no frames")
-        if bool((lengths > self.config.max_frames).any()):
+        size = int(lengths.max()) if validated_size is None else validated_size
+        if size > self.config.max_frames:
             raise UtteranceTooLong("utterance exceeds max_frames; split the input")
-        size = int(lengths.max())
         ends = durations.cumsum(1)
         frame = torch.arange(size, device=hidden.device)[None].expand(hidden.shape[0], size).contiguous()
         index = torch.searchsorted(ends, frame, right=True).clamp(max=durations.shape[1] - 1)

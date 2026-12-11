@@ -210,6 +210,12 @@ def pad_batch(items):
              for key in ("tokens", "stress", "durations", "prosody", "pitch_trusted", "wave")}
     batch["token_lengths"] = torch.tensor([x["tokens"].numel() for x in items])
     batch["frame_lengths"] = torch.tensor([x["prosody"].shape[0] for x in items])
+    if any(x["durations"].shape != x["tokens"].shape or x["tokens"].numel() == 0 for x in items):
+        raise ValueError("invalid token or duration length")
+    if (batch["durations"] < 0).any() or (batch["frame_lengths"] < 1).any():
+        raise ValueError("invalid durations or empty utterance")
+    if not torch.equal(batch["durations"].sum(1), batch["frame_lengths"]):
+        raise ValueError("durations do not sum to the acoustic frame count")
     batch["speakers"] = torch.tensor([x["speaker"] for x in items])
     config = None
     if all("mel" in x for x in items):
