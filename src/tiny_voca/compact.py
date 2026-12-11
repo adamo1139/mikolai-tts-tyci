@@ -5,7 +5,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from .audio import read_wave, convert_wave
+from .audio import PreparedWave, read_wave, convert_wave
 
 
 def load_prosody(path):
@@ -17,8 +17,12 @@ def load_prosody(path):
 def load_features(path, row, config, pcm=None):
     if path.suffix != ".npy":
         return torch.load(path, map_location="cpu", weights_only=True)
-    samples = (read_wave(row["audio_path"], config) if pcm is None else
-               convert_wave(pcm.astype(np.float32) / 32768, 48000, config))
+    if pcm is None:
+        samples = read_wave(row["audio_path"], config)
+    elif isinstance(pcm, PreparedWave):
+        samples = pcm.samples
+    else:
+        samples = convert_wave(pcm.astype(np.float32) / 32768, 48000, config)
     wave = torch.from_numpy(samples)
     padding = row["frames"] * config.hop - wave.numel()
     if not 0 <= padding < config.hop:

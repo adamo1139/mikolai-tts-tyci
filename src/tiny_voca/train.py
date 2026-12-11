@@ -33,7 +33,7 @@ WEIGHTS = {"duration": 1.0, "pause": 1.0, "pitch": 2.0, "pitch_spread": 2.0, "vo
 SEMITONES = 12 / math.log(2)
 
 
-def prepare_opus_batches(train, batches, workers, cache, device):
+def prepare_opus_batches(train, batches, workers, cache, device, fallback_cache):
     from .audio import decode_opus
 
     ready, missing, paths = {}, [], {}
@@ -49,7 +49,7 @@ def prepare_opus_batches(train, batches, workers, cache, device):
         else:
             ready[index] = item
     unique_paths = list(dict.fromkeys(paths.values()))
-    decoded = dict(decode_opus(device, unique_paths, 256)) if unique_paths else {}
+    decoded = dict(decode_opus(device, unique_paths, 256, fallback_cache)) if unique_paths else {}
 
     def prepare(index):
         pcm = decoded[paths[index]] if index in paths else None
@@ -615,6 +615,8 @@ def train_run(args, world, rank, resources):
     samples = train if clip_cache is None else clip_cache
 
     decoder = resources.enter_context(ThreadPoolExecutor(1)) if args.opus_cuda else None
+    from .audio import OpusFallbackCache
+    fallback_cache = OpusFallbackCache(train.root, c) if decoder else None
     device_index = torch.cuda.current_device() if decoder else None
     group_size = max(1, args.prefetch_batches // 2) if decoder else 1
     pending = deque()
@@ -630,7 +632,7 @@ def train_run(args, world, rank, resources):
                 batches.append([pool[i] for i in sampler.next()])
                 states.append(sampler.state())
             if decoder:
-                group = decoder.submit(prepare_opus_batches, train, batches, loader, clip_cache, device_index)
+                group = decoder.submit(prepare_opus_batches, train, batches, loader, clip_cache, device_index, fallback_cache)
                 pending.extend((group, i, state) for i, state in enumerate(states))
             else:
                 futures = [loader.submit(samples.__getitem__, i) for i in batches[0]]

@@ -1,4 +1,7 @@
+from contextlib import closing
+from dataclasses import dataclass
 import math
+import sqlite3
 
 import numpy as np
 import soundfile as sf
@@ -26,25 +29,70 @@ def convert_wave(wave, sr, config):
     return wave
 
 
-def decode_opus(device, paths, batch_size):
+@dataclass
+class PreparedWave:
+    samples: np.ndarray
+
+
+class OpusFallbackCache:
+    """Share only rejected clips across ranks and restarts, at the model sample rate."""
+
+    def __init__(self, root, config):
+        self.path = root / f"opus-fallback-v1-{config.sample_rate}.sqlite3"
+        self.config = config
+        with closing(self.connect()) as db:
+            db.execute("CREATE TABLE IF NOT EXISTS clips "
+                       "(path TEXT PRIMARY KEY, size INTEGER, mtime INTEGER, samples BLOB NOT NULL)")
+
+    def connect(self):
+        return sqlite3.connect(self.path, timeout=60)
+
+    @staticmethod
+    def unpack(row, stat):
+        if row and row[:2] == (stat.st_size, stat.st_mtime_ns):
+            return PreparedWave(np.frombuffer(row[2], dtype="<f4").copy())
+
+    def lookup(self, db, paths):
+        hits = {}
+        for start in range(0, len(paths), 256):
+            chunk = {str(p): p for p in paths[start:start + 256]}
+            marks = ",".join("?" for _ in chunk)
+            for name, *row in db.execute(f"SELECT path,size,mtime,samples FROM clips WHERE path IN ({marks})", tuple(chunk)):
+                p = chunk[name]
+                wave = self.unpack(tuple(row), p.stat())
+                if wave is not None:
+                    hits[p] = wave
+        return hits
+
+    def recover(self, db, path, error):
+        with db:
+            db.execute("BEGIN IMMEDIATE")
+            wave = self.lookup(db, [path]).get(path)
+            if wave is None:
+                stat = path.stat()
+                samples = read_wave(path, self.config)
+                db.execute("INSERT OR REPLACE INTO clips VALUES (?, ?, ?, ?)",
+                           (str(path), stat.st_size, stat.st_mtime_ns, samples.astype("<f4", copy=False).tobytes()))
+                wave = PreparedWave(samples)
+                print(f"Opus CUDA: {error}; cached soundfile waveform", flush=True)
+        return wave
+
+
+def decode_opus(device, paths, batch_size, cache):
     import cupy
     from opus_gpu import decode_many
-    with cupy.cuda.Device(device):
-        remaining = paths
-        fallback = set()
+    with closing(cache.connect()) as db, cupy.cuda.Device(device):
+        decoded = cache.lookup(db, paths)
+        remaining = [p for p in paths if p not in decoded]
         while remaining:
             try:
-                decoded = dict(decode_many(remaining, backend="cuda", output="numpy",
+                decoded.update(decode_many(remaining, backend="cuda", output="numpy",
                                            workers=1, batch_size=batch_size))
                 break
             except ValueError as error:
-                # read_stream prefixes parser errors with the offending path.
                 bad = next((p for p in remaining if str(error).startswith(f"{p}: ")), None)
                 if bad is None:
                     raise
-                print(f"Opus CUDA: {error}; retrying this clip with soundfile", flush=True)
-                fallback.add(bad)
-                remaining = [p for p in remaining if p != bad]
-        else:
-            decoded = {}
-        return [(p, None if p in fallback else decoded[p]) for p in paths]
+                decoded[bad] = cache.recover(db, bad, error)
+                remaining = [p for p in remaining if p not in decoded]
+        return [(p, decoded[p]) for p in paths]
