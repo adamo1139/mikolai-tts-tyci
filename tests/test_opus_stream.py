@@ -59,3 +59,34 @@ class StreamingDecodeTest(unittest.TestCase):
         calls, groups = self.run_stream(batch_size=1024, total=2067)
         self.assertEqual(len(calls), 1)
         self.assertEqual(groups, [1024, 1024, 19])
+
+    def test_prefetch_continues_after_metrics_write(self):
+        import json
+        import sys
+        import tempfile
+        from helpers import small_config, write_annotations
+        from tiny_voca import train
+
+        # Use CPU fixtures through the real Opus worker and SQLite lifecycle.
+        # Only device selection is bypassed; predecoded fixtures need no GPU.
+        run = train.train_run
+
+        def cpu_run(args, world, rank, resources):
+            args.opus_cuda = True
+            return run(args, world, rank, resources)
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            config = small_config()
+            (root / "config.json").write_text(json.dumps(config.to_dict()))
+            argv = ["train", "--device", "cpu", "--config", str(root / "config.json"),
+                    "--output", str(root / "out"), "--no-cache", "--prefetch-collate",
+                    "--loader-workers", "1", "--prefetch-batches", "2", "--log-every", "1",
+                    "--steps", "4", "--batch-frames", "200", "--max-batch", "2"]
+            for split in ("train", "validation"):
+                argv.extend(["--" + split, str(write_annotations(root, config, split))])
+            with patch.object(sys, "argv", argv), patch.object(train, "train_run", cpu_run), \
+                    patch("torch.cuda.current_device", return_value=0):
+                train.main()
+            reports = (root / "out/metrics.jsonl").read_text().splitlines()
+            self.assertEqual([json.loads(r)["step"] for r in reports], [1, 2, 3, 4])

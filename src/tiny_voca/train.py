@@ -707,16 +707,16 @@ def train_run(args, world, rank, resources):
     if decoder:
         if rank == 0:
             print(f"Opus CUDA per rank: batch_size={args.opus_decode_batch}, read_workers={args.opus_read_workers}, continuous input", flush=True)
-        stream = prepared_opus_stream(train, next_batch, args.steps - step, loader, clip_cache, device_index,
+        opus_batches = prepared_opus_stream(train, next_batch, args.steps - step, loader, clip_cache, device_index,
                                       fallback_cache, args.opus_decode_batch, args.opus_read_workers)
         # SQLite and the CuPy stream context belong to this executor's thread.
-        resources.callback(lambda: decoder.submit(stream.close).result())
+        resources.callback(lambda: decoder.submit(opus_batches.close).result())
 
     def fill_queue(consumed_step):
         target = min(args.prefetch_batches, args.steps - consumed_step)
         while len(pending) < target:
             if decoder:
-                pending.append((decoder.submit(next, stream), None))
+                pending.append((decoder.submit(next, opus_batches), None))
             else:
                 batch, state = next_batch()
                 pending.append(([loader.submit(samples.__getitem__, i) for i in batch], state))
