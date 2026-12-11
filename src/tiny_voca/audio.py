@@ -1,5 +1,6 @@
 from contextlib import closing
 from dataclasses import dataclass
+from functools import lru_cache
 import math
 import sqlite3
 
@@ -78,10 +79,17 @@ class OpusFallbackCache:
         return wave
 
 
+@lru_cache(maxsize=None)
+def _opus_stream(device):
+    import cupy
+    with cupy.cuda.Device(device):
+        return cupy.cuda.Stream(non_blocking=True)
+
+
 def decode_opus(device, paths, batch_size, cache, *, checked=False):
     import cupy
     from opus_gpu import decode_many
-    with closing(cache.connect()) as db, cupy.cuda.Device(device):
+    with closing(cache.connect()) as db, cupy.cuda.Device(device), _opus_stream(device):
         decoded = {} if checked else cache.lookup(db, paths)
         remaining = [p for p in paths if p not in decoded]
         while remaining:
