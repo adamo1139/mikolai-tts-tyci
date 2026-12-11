@@ -86,8 +86,15 @@ def decode_opus(device, paths, batch_size, cache):
         remaining = [p for p in paths if p not in decoded]
         while remaining:
             try:
-                decoded.update(decode_many(remaining, backend="cuda", output="numpy",
-                                           workers=1, batch_size=batch_size))
+                # Share a short tail with the preceding batch (e.g. 257 -> 129 + 128).
+                batches = math.ceil(len(remaining) / batch_size)
+                base, extra = divmod(len(remaining), batches)
+                offset = 0
+                for i in range(batches):
+                    end = offset + base + (i < extra)
+                    decoded.update(decode_many(remaining[offset:end], backend="cuda", output="numpy",
+                                               workers=1, batch_size=batch_size))
+                    offset = end
                 break
             except ValueError as error:
                 bad = next((p for p in remaining if str(error).startswith(f"{p}: ")), None)
