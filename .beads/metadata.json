@@ -1,0 +1,7 @@
+{
+  "database": "dolt",
+  "backend": "dolt",
+  "dolt_mode": "embedded",
+  "dolt_database": "tyci",
+  "project_id": "80b2e60b-4cde-4d37-96c4-58e3ef0ba717"
+}
