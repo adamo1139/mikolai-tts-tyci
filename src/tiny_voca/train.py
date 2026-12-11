@@ -9,7 +9,7 @@ downloads and no infrastructure management happen here.
 import argparse
 from collections import defaultdict, deque
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 import uuid
 import io
 import json
@@ -686,8 +686,14 @@ def train_run(args, world, rank, resources):
             return job.result()[position]
         return [future.result() for future in job]
 
+    # Only the process launched under Nsight Systems enables these annotations.
+    nsight = os.environ.get("TYCI_NSYS_TRACE") == "1"
+    trace_range = torch.cuda.nvtx.range if nsight else lambda name: nullcontext()
+
     def pad_pending(job, position):
-        return pad_batch(resolve_items(job, position))
+        items = resolve_items(job, position)
+        with trace_range("pad_next_batch_cpu"):
+            return pad_batch(items)
 
     pad_worker = resources.enter_context(ThreadPoolExecutor(1)) if args.prefetch_collate else None
     if loader:
@@ -700,6 +706,8 @@ def train_run(args, world, rank, resources):
         paused = thermostat()                       # cooling time counts neither as training time nor in the speed figures
         start += paused
         window_start += paused
+        if nsight and step == profile_start:
+            torch.cuda.cudart().cudaProfilerStart()
         if args.profile_steps > 0 and step == profile_start:
             activities = [torch.profiler.ProfilerActivity.CPU]
             if torch.device(args.device).type == "cuda":
@@ -713,7 +721,8 @@ def train_run(args, world, rank, resources):
             result_start = time.monotonic()
             if pad_worker:
                 padded_ready = next_padded.done()
-                padded = next_padded.result()
+                with trace_range("wait_for_padded_batch"):
+                    padded = next_padded.result()
             else:
                 items = resolve_items(job, position)
             result_seconds = time.monotonic() - result_start
@@ -723,11 +732,13 @@ def train_run(args, world, rank, resources):
         else:
             items = [samples[pool[i]] for i in sampler.next()]
         data_wait = time.monotonic() - wait_start
-        batch = finish_batch(padded, args.device) if pad_worker else collate(items, args.device)
+        with trace_range("transfer_and_mel"):
+            batch = finish_batch(padded, args.device) if pad_worker else collate(items, args.device)
         if pad_worker:
             del padded
         compute_start = time.monotonic()
-        metrics = optimize_step(system, critics, optimizer, critic_optimizer, batch, step, recipe)
+        with trace_range("optimize_step"):
+            metrics = optimize_step(system, critics, optimizer, critic_optimizer, batch, step, recipe)
         if args.profile_steps:
             metrics["profile_collate_host_seconds"] = compute_start - wait_start - data_wait
             metrics["profile_optimize_seconds"] = time.monotonic() - compute_start
@@ -740,6 +751,9 @@ def train_run(args, world, rank, resources):
         if clip_cache is not None:
             metrics["clip_cache_hit_fraction"], metrics["clip_cache_gib"] = clip_cache.stats()
         step += 1
+        if nsight and step == profile_start + 6:
+            torch.cuda.synchronize()
+            torch.cuda.cudart().cudaProfilerStop()
         for key, value in metrics.items():
             window[key] += value
         window_steps += 1
