@@ -29,7 +29,7 @@ class StreamingDecodeTest(unittest.TestCase):
 
         files = [Path(f"{i}.ogg") for i in range(total)]
         train = SimpleNamespace(rows=[{"path": "clip.npy", "audio_path": str(p)} for p in files],
-                                prepare_item=lambda i, pcm: (i, pcm))
+                                prepare_item=lambda i, pcm, *, row: (i, pcm))
         cache = SimpleNamespace(connect=lambda: SimpleNamespace(close=lambda: None),
                                 lookup=lambda db, paths: {p: p for p in paths if p in recovered}, recover=lambda db, path, error: path)
         batches = [[i, i] for i in range(start, len(files))]
@@ -90,3 +90,22 @@ class StreamingDecodeTest(unittest.TestCase):
                 train.main()
             reports = (root / "out/metrics.jsonl").read_text().splitlines()
             self.assertEqual([json.loads(r)["step"] for r in reports], [1, 2, 3, 4])
+            self.assertTrue(all(json.loads(r)["cpu_seconds_per_1000_audio"] > 0 for r in reports))
+
+    def test_prepare_preserves_order_on_invalid_ogg(self):
+        from tiny_voca.audio import decode_opus
+
+        files = [Path(name) for name in ("ok.ogg", "bad.ogg", "other.ogg", "ok.ogg")]
+
+        def decode(paths, **kwargs):
+            group = list(paths)
+            if files[1] in group:
+                raise ValueError(f"{files[1]}: invalid Ogg page header")
+            yield from ((path, path.name) for path in group)
+
+        with patch.dict("sys.modules", {
+            "cupy": SimpleNamespace(cuda=SimpleNamespace(Device=lambda d: nullcontext())),
+            "opus_gpu": SimpleNamespace(decode_many=decode),
+        }), patch("tiny_voca.audio._opus_stream", return_value=nullcontext()):
+            decoded = decode_opus(0, files, 1024)
+        self.assertEqual(decoded, [(p, None if p == files[1] else p.name) for p in files])

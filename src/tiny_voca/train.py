@@ -22,6 +22,7 @@ import torch.distributed as dist
 from torch import nn
 from torch.nn import functional as F
 from . import fft_trace, fft_blocks
+from .compact import compact_audio
 from .config import CHECKPOINT_FORMAT, Config
 from .data import PreparedClipCache, AnnotatedDataset, BucketSampler, collate, finish_batch, pad_batch
 from .losses import Discriminators, SpectralLoss, discriminator_loss, generator_gan_loss, masked_mean
@@ -35,7 +36,7 @@ SEMITONES = 12 / math.log(2)
 
 
 def plan_opus_batches(train, next_batch, batch_size, available, cache, fallback_cache, db):
-    batches, states, ready, missing, paths = [], [], {}, set(), {}
+    batches, states, ready, missing, paths = [], [], {}, {}, {}
     queued, recovered = set(), {}
     sampled = 0
     while len(batches) < available:
@@ -50,9 +51,10 @@ def plan_opus_batches(train, next_batch, batch_size, available, cache, fallback_
             item = cache.lookup(index) if cache is not None else None
             if item is not None:
                 ready[index] = item
-                continue
-            missing.add(index)
+                if not cache.targets_only or "wave" in item:
+                    continue
             row = train.rows[index]
+            missing[index] = row
             if row["path"].endswith(".npy"):
                 path = Path(row["audio_path"])
                 if path.suffix.lower() in (".ogg", ".opus"):
@@ -101,7 +103,11 @@ def prepared_opus_stream(train, next_batch, steps, workers, cache, device, fallb
 
                     def prepare(index):
                         pcm = waves[paths[index]] if index in paths else None
-                        item = train.prepare_item(index, pcm)
+                        row = missing[index]
+                        if index in ready:
+                            audio = compact_audio(row, train.config, pcm, defer_resample=train.fused_opus_resample)
+                            return {**ready[index], **audio}
+                        item = train.prepare_item(index, pcm, row=row)
                         return cache.store(index, item) if cache is not None else item
 
                     for batch, state in zip(batches, states):
@@ -110,8 +116,12 @@ def prepared_opus_stream(train, next_batch, steps, workers, cache, device, fallb
                             if index in paths:
                                 while paths[index] not in waves:
                                     next(decoded)
-                        ready.update(zip(needed, workers.map(prepare, needed)))
-                        missing.difference_update(needed)
+                        # The decoder already runs off the training thread. Avoid
+                        # one Future per clip when target preparation is serial.
+                        prepared = workers.map(prepare, needed) if workers else map(prepare, needed)
+                        ready.update(zip(needed, prepared))
+                        for index in needed:
+                            del missing[index]
                         yield [ready[i] for i in batch], state
                     waves.clear()
                     ready.clear()
@@ -355,14 +365,21 @@ def balanced_indices(dataset, limit):
 
 
 def check_leakage(train, validation):
-    ids = {r["id"] for r in train.rows}
-    texts = defaultdict(list)
+    # Scan the large mmap-backed manifest once. Retain at most three
+    # matching examples for each validation sentence.
+    validation_ids = {row["id"] for row in validation.rows}
+    texts = {row["text_hash"]: [] for row in validation.rows}
+    ids = set()
     for row in train.rows:
-        texts[row["text_hash"]].append(row["id"])
+        if row["id"] in validation_ids:
+            ids.add(row["id"])
+        examples = texts.get(row["text_hash"])
+        if examples is not None and len(examples) < 3:
+            examples.append(row["id"])
     collisions = []
     for row in validation.rows:
-        if row["id"] in ids or row["text_hash"] in texts:
-            collisions.append({"validation_id": row["id"], "train_ids": texts.get(row["text_hash"], [])[:3], "text": row.get("text", "")[:160]})
+        if row["id"] in ids or texts[row["text_hash"]]:
+            collisions.append({"validation_id": row["id"], "train_ids": texts[row["text_hash"]], "text": row.get("text", "")[:160]})
             if len(collisions) == 5:
                 break
     if collisions:
@@ -716,11 +733,13 @@ def train_run(args, world, rank, resources):
         if rank == 0:
             atomic_save(state, args.output / f"step-{step:08d}.pt")
     window, window_steps, window_start = defaultdict(float), 0, time.monotonic()
+    cpu_start = time.process_time()
     metric_window = {}
     thermostat = Thermostat(args.max_temp, log=lambda message: print(json.dumps({"thermal": message}, ensure_ascii=False), flush=True))
     loader = resources.enter_context(ThreadPoolExecutor(args.loader_workers)) if args.loader_workers else None
 
-    clip_cache = PreparedClipCache(train, args.clip_cache_mib * 2**20) if args.clip_cache_mib else None
+    clip_cache = (PreparedClipCache(train, args.clip_cache_mib * 2**20, targets_only=bool(args.opus_resident_mib))
+                  if args.clip_cache_mib else None)
     samples = train if clip_cache is None else clip_cache
 
     resident = None
@@ -740,7 +759,8 @@ def train_run(args, world, rank, resources):
     if decoder:
         if rank == 0:
             print(f"Opus CUDA per rank: batch_size={args.opus_decode_batch}, read_workers={args.opus_read_workers}, continuous input", flush=True)
-        opus_batches = prepared_opus_stream(train, next_batch, args.steps - step, loader, clip_cache, device_index,
+        target_workers = loader if args.loader_workers > 1 else None
+        opus_batches = prepared_opus_stream(train, next_batch, args.steps - step, target_workers, clip_cache, device_index,
                                       fallback_cache, args.opus_decode_batch, args.opus_read_workers, resident)
         # SQLite and the CuPy stream context belong to this executor's thread.
         resources.callback(lambda: decoder.submit(opus_batches.close).result())
@@ -833,7 +853,7 @@ def train_run(args, world, rank, resources):
             metrics["opus_resident_peak_mib"] = resident.peak_bytes / 2**20
             metrics["opus_resident_fraction"] = resident.resident_clips / max(1, resident.resident_clips + resident.spilled_clips)
         if clip_cache is not None:
-            metrics["clip_cache_hit_fraction"], metrics["clip_cache_gib"] = clip_cache.stats()
+            metrics.update(clip_cache.stats())
         step += 1
         if nsight and step == min(profile_start + args.nsys_steps, args.steps):
             torch.cuda.synchronize()
@@ -889,15 +909,19 @@ def train_run(args, world, rank, resources):
                     device_sums[key] = device_sums[key] + value if key in device_sums else value
             metric_window.clear()
             names = sorted(device_sums)
+            # Process CPU time covers each rank's training and loader threads.
+            window["cpu_seconds"] = time.process_time() - cpu_start
             host_names = sorted(window)
             totals = torch.cat((torch.stack([device_sums[key] for key in names]),
                                 torch.tensor([window[key] for key in host_names], dtype=torch.float64, device=args.device)))
             if world > 1:
                 dist.all_reduce(totals)
-            record = {key: value if key in ("frames", "utterances") else value / (world * window_steps)
+            record = {key: value if key in ("frames", "utterances", "cpu_seconds") else value / (world * window_steps)
                       for key, value in zip(names + host_names, totals.tolist())}
+            audio_seconds = record["frames"] * c.hop / c.sample_rate
+            record["cpu_seconds_per_1000_audio"] = 1000 * record.pop("cpu_seconds") / audio_seconds
             record.update(step=step, elapsed_seconds=elapsed, steps_per_second=window_steps / max(seconds, 1e-9),
-                          audio_seconds_per_second=record["frames"] * c.hop / c.sample_rate / max(seconds, 1e-9),
+                          audio_seconds_per_second=audio_seconds / max(seconds, 1e-9),
                           learning_rate=optimizer.param_groups[0]["lr"])
             if save and rank == 0:
                 record.update(validate(system, validation, validation_indices, args.device, recipe["weights"]))
@@ -919,6 +943,7 @@ def train_run(args, world, rank, resources):
                         run.log(record)
                 print(json.dumps(record), flush=True)
             window, window_steps, window_start = defaultdict(float), 0, time.monotonic()
+            cpu_start = time.process_time()
         if should_stop:
             break
 

@@ -19,6 +19,11 @@ def load_prosody(path):
 def load_features(path, row, config, pcm=None, *, defer_resample=False):
     if path.suffix != ".npy":
         return torch.load(path, map_location="cpu", weights_only=True)
+    audio = compact_audio(row, config, pcm, defer_resample=defer_resample)
+    return {**audio, "prosody": load_prosody(path)}
+
+
+def compact_audio(row, config, pcm, *, defer_resample):
     if isinstance(pcm, PCMView):
         wave = pcm
         key, samples = "pcm48", (pcm.length + 1) // 2
@@ -41,7 +46,7 @@ def load_features(path, row, config, pcm=None, *, defer_resample=False):
         raise ValueError(f"source audio length changed: {row['audio_path']}")
     if key == "wave" and padding:
         wave = F.pad(wave, (0, padding))
-    return {key: wave, "prosody": load_prosody(path)}
+    return {key: wave}
 
 
 @lru_cache(maxsize=16)

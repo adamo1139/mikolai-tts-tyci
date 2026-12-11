@@ -92,8 +92,10 @@ def stream_opus(device, requests, cache, db, batch_size, workers, resident_queue
     import cupy
     from opus_gpu import decode_many
 
-    from .resident_opus import GroupReader
-    reader = GroupReader(resident_queue) if resident_queue is not None else None
+    reader = None
+    if resident_queue is not None:
+        from .resident_opus import GroupReader
+        reader = GroupReader(resident_queue)
     pending = deque()
 
     def paths():
@@ -119,7 +121,7 @@ def stream_opus(device, requests, cache, db, batch_size, workers, resident_queue
                 bad = next((p for _, p in pending if str(error).startswith(f"{p}: ")), None)
                 if bad is None:
                     raise
-                wave = cache.recover(db, bad, error)
+                wave = cache.recover(db, bad, error) if cache is not None else None
                 retry = deque()
                 for destination, path in pending:
                     if path == bad:
@@ -128,3 +130,12 @@ def stream_opus(device, requests, cache, db, batch_size, workers, resident_queue
                         retry.append((destination, path))
                 pending = retry
                 yield
+
+
+def decode_opus(device, paths, batch_size):
+    """Offline preparation passes undecodable paths to its soundfile worker."""
+    decoded = {}
+    requests = ((decoded, path) for path in paths)
+    for _ in stream_opus(device, requests, None, None, batch_size, workers=1):
+        pass
+    return [(path, decoded[path]) for path in paths]

@@ -56,8 +56,8 @@ def resample_groups(sources, batch, width, device):
                     raise ValueError("decoded PCM and training batch belong to different devices")
                 stream.wait_event(group.ready)
             else:
-                pcm = source.to(wave.device)
-            desc = rows.to(wave.device)
+                pcm = source.to(wave.device, non_blocking=True)
+            desc = rows.to(wave.device, non_blocking=True)
             _decimate[(triton.cdiv(width, 256), len(rows))](
                 pcm, desc, _taps(wave.device), wave, width, BLOCK=256, GROUPED=True, enable_fp_fusion=False)
             if group is not None:

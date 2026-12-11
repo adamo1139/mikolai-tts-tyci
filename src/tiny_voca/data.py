@@ -13,6 +13,7 @@ import hashlib
 import mmap
 import json
 from pathlib import Path
+import numpy as np
 import torch
 from torch.nn.utils.rnn import pad_sequence
 
@@ -53,30 +54,79 @@ def continuous_pitch(pitch, voiced, default=0.0, window=5, tolerance=0.45):
     return curve, trusted.float()
 
 
+def compact_targets(raw, row, config, voiced_vowels):
+    """Clean the private float32 buffer from load_prosody before padding."""
+    array = raw.numpy()
+    if not np.isfinite(array).all():
+        raise ValueError("non-finite features")
+    pitch, voiced, energy = array.T
+    trusted = voiced > 0.5
+    values = pitch[trusted]
+    if values.size >= 3:
+        padded = np.pad(values, 2, mode="edge")
+        windows = np.lib.stride_tricks.sliding_window_view(padded, 5)
+        median = np.partition(windows, 2, axis=1)[:, 2]
+        trusted[trusted] = np.abs(values - median) <= np.float32(0.45)
+
+    # Prefix/suffix scans give the nearest trusted frame on each side.
+    index = np.flatnonzero(trusted)
+    if index.size:
+        pos = np.arange(len(pitch))
+        left = np.maximum.accumulate(np.where(trusted, pos, index[0]))
+        right = np.minimum.accumulate(np.where(trusted, pos, index[-1])[::-1])[::-1]
+        span = np.maximum(1, right - left).astype(np.float32)
+        weight = np.clip((pos - left).astype(np.float32) / span, 0, 1)
+        pitch[:] = pitch[left] * (1 - weight) + pitch[right] * weight
+    else:
+        pitch.fill(0)
+    # Force vowel voicing only after recording the pitch tracker's trust mask.
+    if voiced_vowels:
+        vowel = np.repeat([token in VOWEL_IDS for token in row["tokens"]], row["durations"])
+        np.maximum(voiced, vowel, out=voiced)
+    energy -= config.energy_mean
+    energy /= config.energy_scale
+    return raw, torch.from_numpy(trusted.astype(np.float32))
+
+
 class PreparedClipCache:
     """Bound retained CPU tensor storage per rank; concurrent misses may decode in parallel."""
-    def __init__(self, dataset, budget):
+    def __init__(self, dataset, budget, *, targets_only=False):
+        self.targets_only = targets_only
         self.dataset = dataset
         self.budget = budget
         self.entries = OrderedDict()
         self.lock = Lock()
-        self.used = self.hits = self.requests = 0
+        self.used = self.hits = self.target_hits = self.requests = 0
 
     def __getitem__(self, index):
         item = self.lookup(index)
-        return self.store(index, self.dataset[index]) if item is None else item
+        if item is None or ("wave" not in item and "pcm48" not in item):
+            return self.store(index, self.dataset[index])
+        return item
 
     def lookup(self, index):
         with self.lock:
             self.requests += 1
             if index in self.entries:
-                self.hits += 1
+                item = self.entries[index][0]
+                self.target_hits += 1
+                if "wave" in item or "pcm48" in item:
+                    self.hits += 1
                 self.entries.move_to_end(index)
-                return self.entries[index][0]
+                return item
 
     def store(self, index, item):
+        # Resident and spilled clips share a single host budget for targets.
+        # Always attach the new decoder result, never retain a device view.
+        if self.targets_only and "pcm48" in item:
+            self._insert(index, {k: v for k, v in item.items() if k != "pcm48"})
+            return item
         if isinstance(item.get("pcm48"), PCMView):
             return item  # the host LRU must never pin an entire decoder group
+        self._insert(index, item)
+        return item
+
+    def _insert(self, index, item):
         size = sum(t.untyped_storage().nbytes() for t in item.values() if torch.is_tensor(t))
         with self.lock:
             if size <= self.budget and index not in self.entries:
@@ -85,11 +135,14 @@ class PreparedClipCache:
                     self.used -= removed
                 self.entries[index] = item, size
                 self.used += size
-        return item
 
     def stats(self):
         with self.lock:
-            return self.hits / max(1, self.requests), self.used / 2**30
+            requests = max(1, self.requests)
+            metrics = {"clip_cache_hit_fraction": self.hits / requests, "clip_cache_gib": self.used / 2**30}
+            if self.targets_only:
+                metrics["target_cache_hit_fraction"] = self.target_hits / requests
+            return metrics
 
 
 class IndexedManifest:
@@ -123,7 +176,7 @@ class AnnotatedDataset:
         if not metadata.get("complete"):
             raise ValueError("annotation run is incomplete; finish it with --resume before training")
         self.annotation = metadata["fingerprint"]
-        self.root = Path(acoustic_root or metadata["acoustic_root"])
+        self.root = Path(acoustic_root or metadata["acoustic_root"]).resolve()
         from .journal import file_hash
         self.fingerprint = file_hash(self.manifest)
         # Physical LF-delimited records: Unicode separators inside text are data.
@@ -178,35 +231,38 @@ class AnnotatedDataset:
             return self._cache[index]
         return self.prepare_item(index)
 
-    def prepare_item(self, index, pcm=None):
-        row, c = self.rows[index], self.config
+    def prepare_item(self, index, pcm=None, *, row=None):
+        if row is None:
+            row = self.rows[index]
+        c = self.config
         path = (self.root / row["path"]).resolve()
-        if not path.is_relative_to(self.root.resolve()):
+        if not path.is_relative_to(self.root):
             raise ValueError("feature file escapes the acoustic root")
         stored = load_features(path, row, c, pcm, defer_resample=self.fused_opus_resample)
         t = row["frames"]
         if (("mel" in stored and stored["mel"].shape != (t, c.n_mels)) or stored["prosody"].shape != (t, 3)
                 or ("wave" in stored and stored["wave"].shape != (t * c.hop,))):
             raise ValueError(f"feature dimensions differ from the manifest: {path.name}")
-        if any(not torch.isfinite(stored[k]).all() for k in stored if k in ("mel", "prosody", "wave")):
+        raw = stored["prosody"]
+        if path.suffix == ".npy":
+            prosody, trusted = compact_targets(raw, row, c, self.voiced_vowels)
+        else:
+            if not torch.isfinite(raw).all():
+                raise ValueError("non-finite features")
+            pitch, trusted = continuous_pitch(raw[:, 0], raw[:, 1])
+            voiced = raw[:, 1]
+            if self.voiced_vowels:
+                vowel = torch.repeat_interleave(torch.tensor([t in VOWEL_IDS for t in row["tokens"]]), torch.tensor(row["durations"]))
+                voiced = torch.maximum(voiced, vowel.to(voiced.dtype))
+            prosody = torch.stack((pitch, voiced, (raw[:, 2] - c.energy_mean) / c.energy_scale), dim=-1)
+        if any(not torch.isfinite(stored[k]).all() for k in ("wave", "mel") if k in stored):
             raise ValueError("non-finite features")
-        pitch, trusted = continuous_pitch(stored["prosody"][:, 0], stored["prosody"][:, 1])
-        voiced = stored["prosody"][:, 1]
-        if self.voiced_vowels:
-            # The pitch tracker misses low, creaky vowels (12% of M2's vowel frames),
-            # and a model trained on those labels drops whole vowels. A vowel is voiced
-            # by definition: mark its frames voiced. Their pitch stays interpolated and
-            # untrusted, so the pitch loss still ignores what the tracker did not measure.
-            vowel = torch.repeat_interleave(torch.tensor([t in VOWEL_IDS for t in row["tokens"]]), torch.tensor(row["durations"]))
-            voiced = torch.maximum(voiced, vowel.to(voiced.dtype))
         wave_key = "pcm48" if "pcm48" in stored else "wave"
         item = {
             "tokens": torch.tensor(row["tokens"], dtype=torch.long), "stress": torch.tensor(row["stress"], dtype=torch.long),
             "durations": torch.tensor(row["durations"], dtype=torch.long), "speaker": c.speakers.index(row["speaker"]),
             wave_key: stored[wave_key], **({"mel": stored["mel"]} if "mel" in stored else {"mel_config": c}),
-            # Continuous log pitch, voiced flag, normalized log energy.
-            "prosody": torch.stack((pitch, voiced, (stored["prosody"][:, 2] - c.energy_mean) / c.energy_scale), dim=-1),
-            "pitch_trusted": trusted,
+            "prosody": prosody, "pitch_trusted": trusted,
         }
         if self._cache is not None:
             self._cache[index] = item
@@ -273,7 +329,7 @@ def pad_batch(items):
 
 def finish_batch(padded, device):
     tensors, config = padded
-    batch = {key: value.to(device) for key, value in tensors.items() if key != "pcm_sources"}
+    batch = {key: value.to(device, non_blocking=True) for key, value in tensors.items() if key != "pcm_sources"}
     if "pcm_sources" in tensors:
         from .opus_resample import resample_groups
         width = batch["prosody"].shape[1] * config.hop
