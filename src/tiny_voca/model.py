@@ -45,6 +45,10 @@ def rotate(x, table):
     return torch.stack((a * cos - b * sin, a * sin + b * cos), dim=-1).flatten(-2)
 
 
+def rotate_qk(q, k, table):
+    return rotate(q, table), rotate(k, table)
+
+
 class Attention(nn.Module):
     """Self-attention with rotary (relative) positions: no absolute position
     table, so utterances longer than those seen in training stay in range."""
@@ -52,13 +56,15 @@ class Attention(nn.Module):
     def __init__(self, channels, heads, dropout):
         super().__init__()
         self.heads, self.dropout = heads, dropout
+        self.rotate_qk = rotate_qk
         self.qkv = nn.Linear(channels, 3 * channels)
         self.out = nn.Linear(channels, channels)
 
     def forward(self, x, mask, table):
         b, t, c = x.shape
         q, k, v = self.qkv(x).view(b, t, 3, self.heads, c // self.heads).permute(2, 0, 3, 1, 4)
-        y = F.scaled_dot_product_attention(rotate(q, table), rotate(k, table), v, attn_mask=mask[:, None, None, :],
+        q, k = (self.rotate_qk if self.training else rotate_qk)(q, k, table)
+        y = F.scaled_dot_product_attention(q, k, v, attn_mask=mask[:, None, None, :],
                                            dropout_p=self.dropout if self.training else 0.0)
         return self.out(y.transpose(1, 2).reshape(b, t, c))
 

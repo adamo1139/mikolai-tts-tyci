@@ -24,7 +24,7 @@ from torch.nn import functional as F
 from .config import CHECKPOINT_FORMAT, Config
 from .data import PreparedClipCache, AnnotatedDataset, BucketSampler, collate
 from .losses import Discriminators, SpectralLoss, discriminator_loss, generator_gan_loss, masked_mean
-from .model import TinyVoca
+from .model import Attention, TinyVoca, rotate_qk
 from .text import frontend_fingerprint, frontend_identity
 from .thermal import Thermostat
 
@@ -407,6 +407,7 @@ def main():
     parser.add_argument("--avg-every", type=int, default=50, help="Local optimizer steps between weight averages under torchrun")
     parser.add_argument("--profile-steps", type=int, default=0,
                         help="After 10 warmup steps, profile this many local steps per rank and write operator timings")
+    parser.add_argument("--compile-rope", action="store_true", help="Compile joint Q/K rotary embeddings during training")
     parser.add_argument("--amp-bf16", action="store_true", help="Use CUDA BF16 autocast for generator training layers")
     parser.add_argument("--critic-bf16", action="store_true", help="Run CUDA discriminator convolutions in bfloat16")
     parser.add_argument("--opus-cuda", action="store_true", help="Decode compact training Opus in the per-rank prefetch queue")
@@ -496,6 +497,11 @@ def train_run(args, world, rank, resources):
     if (args.amp_bf16 or args.critic_bf16) and (torch.device(args.device).type != "cuda" or not torch.cuda.is_bf16_supported()):
         raise ValueError("BF16 training requires a CUDA device with bfloat16 support")
     system, critics = TrainingSystem(c, amp_bf16=args.amp_bf16).to(args.device), Discriminators(bf16=args.critic_bf16).to(args.device)
+    if args.compile_rope:
+        compiled_rotate = torch.compile(rotate_qk, fullgraph=True, dynamic=True)
+        for layer in system.model.modules():
+            if isinstance(layer, Attention):
+                layer.rotate_qk = compiled_rotate
     count = sum(p.numel() for p in system.model.parameters())
     if count > 5_000_000:
         raise ValueError(f"inference parameter budget exceeded: {count:,}")
@@ -605,7 +611,7 @@ def train_run(args, world, rank, resources):
                                                              "train_utterances": len(pool), "datasets": fingerprints}, indent=2) + "\n")
         print(json.dumps({"inference_parameters": count, "training_only_parameters": sum(p.numel() for p in system.mel_head.parameters())
                           + sum(p.numel() for p in critics.parameters()), "train_utterances": len(pool), "start_step": step,
-                          "amp_bf16": args.amp_bf16, "branched": bool(args.init_from), "resumed": bool(args.resume)}), flush=True)
+                          "compile_rope": args.compile_rope, "amp_bf16": args.amp_bf16, "branched": bool(args.init_from), "resumed": bool(args.resume)}), flush=True)
     start = time.monotonic()
     system.train()
 
