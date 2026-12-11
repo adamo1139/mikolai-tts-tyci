@@ -6,6 +6,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import MagicMock, patch
 import torch
 
 from tiny_voca.config import CHECKPOINT_FORMAT, Config
@@ -263,6 +264,36 @@ class ModelTests(unittest.TestCase):
                 atomic_save({**state, **change}, path)
                 with self.assertRaisesRegex(ValueError, message):
                     load_model(path)
+
+    def test_listening_schedule_on_resume(self):
+        from tiny_voca import train
+
+        config = small_config()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "config.json").write_text(json.dumps(config.to_dict()))
+            out = root / "out"
+            argv = ["train", "--train", str(write_annotations(root, config, "train")),
+                    "--validation", str(write_annotations(root, config, "validation")),
+                    "--config", str(root / "config.json"), "--output", str(out), "--device", "cpu",
+                    "--gan-start", "20000", "--batch-frames", "200", "--max-batch", "2"]
+            with patch.object(sys, "argv", argv + ["--steps", "1"]):
+                train.main()
+            state = torch.load(out / "last.pt", weights_only=True)
+            wandb = MagicMock()
+            run = wandb.init.return_value.__enter__.return_value
+            run.id = "test"
+            for step in (1000, 10000):
+                atomic_save({**state, "step": step - 1}, out / "last.pt")
+                resume = ["--resume", str(out / "last.pt"), "--wandb", "test", "--steps", str(step)]
+                with (patch.object(sys, "argv", argv + resume), patch.dict(sys.modules, {"wandb": wandb}),
+                      patch("tiny_voca.listening.listening_samples", return_value={"audio": True}) as samples):
+                    train.main()
+                record = run.log.call_args.args[0]
+                self.assertEqual(record["step"], step)
+                self.assertIn("validation_predicted_mel", record)
+                self.assertEqual(samples.call_count, int(step == 10000))
+                self.assertEqual("audio" in record, step == 10000)
 
     def test_training_cli_resumes_same_as_uninterrupted_run(self):
         c = small_config()

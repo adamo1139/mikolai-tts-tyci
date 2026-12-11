@@ -458,6 +458,8 @@ def main():
     parser.add_argument("--subset", type=int, help="Train on the first N utterances (balanced by voice): memorisation check")
     parser.add_argument("--validation-size", type=int, default=32)
     parser.add_argument("--save-every", type=int, default=1000)
+    parser.add_argument("--sample-every", type=int, default=10_000,
+                        help="Generate the 22 W&B listening samples every N global steps (default: 10000)")
     parser.add_argument("--keep-every", type=int, default=10000, help="Keep a numbered checkpoint at this interval and at the GAN boundary")
     parser.add_argument("--log-every", type=int, default=50)
     parser.add_argument("--seed", type=int, default=20261113)
@@ -496,7 +498,8 @@ def main():
     parser.add_argument("--wandb", metavar="PROJECT", help="Log training and validation metrics to this W&B project")
     parser.add_argument("--wandb-name", "--wandb_name", help="Display name of the W&B run")
     args = parser.parse_args()
-    if min(args.steps, args.batch_frames, args.max_batch, args.save_every, args.keep_every, args.log_every, args.crops, args.gan_ramp) < 1:
+    if min(args.steps, args.batch_frames, args.max_batch, args.save_every, args.keep_every,
+           args.log_every, args.sample_every, args.crops, args.gan_ramp) < 1:
         parser.error("steps, batch limits and intervals must be positive")
     if args.max_seconds <= 0 or args.learning_rate <= 0 or args.lr_half_life < 0 or not 0 <= args.teacher_final <= 1:
         parser.error("time cap and learning rate must be positive; half life must be non-negative; teacher_final in [0, 1]")
@@ -703,6 +706,7 @@ def train_run(args, world, rank, resources):
                                                              "train_utterances": len(pool), "datasets": fingerprints}, indent=2) + "\n")
         print(json.dumps({"inference_parameters": count, "training_only_parameters": sum(p.numel() for p in system.mel_head.parameters())
                           + sum(p.numel() for p in critics.parameters()), "train_utterances": len(pool), "start_step": step,
+                          "sample_every": args.sample_every if args.wandb else None,
                           "fft_block_rows": args.fft_block_rows, "compile_rope": args.compile_rope, "amp_bf16": args.amp_bf16, "branched": bool(args.init_from), "resumed": bool(args.resume)}), flush=True)
     start = time.monotonic()
     system.train()
@@ -867,7 +871,7 @@ def train_run(args, world, rank, resources):
                           or (args.stop_file is not None and args.stop_file.exists()))
         retain = step == args.gan_start or step % args.keep_every == 0
         scheduled_save = step % args.save_every == 0 or retain
-        sample_due = bool(args.wandb) and step % 1000 == 0
+        sample_due = bool(args.wandb) and step % args.sample_every == 0
         log_due = step % args.log_every == 0 or sample_due
         # All ranks enter on the same global steps. Latch local stop requests until then.
         sync_due = step % args.avg_every == 0 or log_due or scheduled_save or step == args.steps
