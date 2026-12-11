@@ -68,8 +68,9 @@ def masked_std(value, mask):
 
 
 class TrainingSystem(nn.Module):
-    def __init__(self, config):
+    def __init__(self, config, *, amp_bf16=False):
         super().__init__()
+        self.amp_bf16 = amp_bf16
         self.model = TinyVoca(config)
         self.mel_head = nn.Linear(config.channels, config.n_mels)   # auxiliary, not exported
         self.spectral = SpectralLoss(config.sample_rate)
@@ -84,18 +85,21 @@ class TrainingSystem(nn.Module):
         waveform target does.
         """
         m, c = self.model, self.model.config
-        hidden, token_mask = m.encode(batch["tokens"], batch["stress"], batch["token_lengths"], batch["speakers"])
-        output = m.duration(hidden, token_mask).float()
+        with torch.autocast("cuda", dtype=torch.bfloat16, enabled=self.amp_bf16 and self.training):
+            hidden, token_mask = m.encode(batch["tokens"], batch["stress"], batch["token_lengths"], batch["speakers"])
+            output = m.duration(hidden, token_mask).float()
         # Length is learned only where a token has frames; whether a pause-capable
         # token has any is a separate yes/no target.
         present = batch["durations"] > 0
         duration = masked_mean((output[..., 0] - torch.log1p(batch["durations"].float())).square(), token_mask & present)
         pausable = token_mask & ~m.phone_tokens[batch["tokens"]]
         pause = masked_mean(F.binary_cross_entropy_with_logits(output[..., 1], present.float(), reduction="none"), pausable)
-        frames, frame_mask, lengths = m.expand(hidden, batch["durations"], token_mask, batch["speakers"])
+        with torch.autocast("cuda", dtype=torch.bfloat16, enabled=self.amp_bf16 and self.training):
+            frames, frame_mask, lengths = m.expand(hidden, batch["durations"], token_mask, batch["speakers"])
         if not torch.equal(lengths, batch["frame_lengths"]):
             raise ValueError("durations do not sum to the acoustic frame count")
-        prosody_hidden, prediction = m.predict_prosody(frames, frame_mask)
+        with torch.autocast("cuda", dtype=torch.bfloat16, enabled=self.amp_bf16 and self.training):
+            prosody_hidden, prediction = m.predict_prosody(frames, frame_mask)
         prediction, target = prediction.float(), batch["prosody"]
         trusted = batch["pitch_trusted"]
         # Recorded pitch counts fully; interpolated stretches only keep the curve continuous.
@@ -111,9 +115,11 @@ class TrainingSystem(nn.Module):
         energy = masked_mean((prediction[..., 2] - target[..., 2]).abs(), frame_mask)
         teacher = torch.rand(len(lengths), device=lengths.device) < teacher_probability
         condition = torch.where(teacher[:, None, None], target, m.hard_prosody(prediction.detach()))
-        acoustic = m.decode(prosody_hidden, condition.to(prosody_hidden.dtype), frame_mask)
+        with torch.autocast("cuda", dtype=torch.bfloat16, enabled=self.amp_bf16 and self.training):
+            acoustic = m.decode(prosody_hidden, condition.to(prosody_hidden.dtype), frame_mask)
+            mel_prediction = self.mel_head(acoustic).float()
         mel_target = (batch["mel"] - c.mel_mean) / c.mel_scale
-        mel_head = masked_mean((self.mel_head(acoustic).float() - mel_target).abs().mean(-1), frame_mask)
+        mel_head = masked_mean((mel_prediction - mel_target).abs().mean(-1), frame_mask)
         phase = 2 * math.pi * torch.rand(len(lengths), device=lengths.device) if random_phase else None
         wave = m.vocoder(acoustic, m.frequency(target[..., 0]), lengths, phase=phase)
         stft, mel = self.spectral(wave, batch["wave"], lengths * c.hop)
@@ -381,6 +387,7 @@ def main():
     parser.add_argument("--avg-every", type=int, default=50, help="Local optimizer steps between weight averages under torchrun")
     parser.add_argument("--profile-steps", type=int, default=0,
                         help="After 10 warmup steps, profile this many local steps per rank and write operator timings")
+    parser.add_argument("--amp-bf16", action="store_true", help="Use CUDA BF16 autocast for generator training layers")
     parser.add_argument("--critic-bf16", action="store_true", help="Run CUDA discriminator convolutions in bfloat16")
     parser.add_argument("--opus-cuda", action="store_true", help="Decode compact training Opus in the per-rank prefetch queue")
     parser.add_argument("--prefetch-batches", type=int, default=1, help="Prepared batches ahead per rank")
@@ -466,9 +473,9 @@ def train_run(args, world, rank, resources):
         train.preload(pool)
         if rank == 0:
             validation.preload(validation_indices)
-    if args.critic_bf16 and (torch.device(args.device).type != "cuda" or not torch.cuda.is_bf16_supported()):
-        raise ValueError("--critic-bf16 requires a CUDA device with bfloat16 support")
-    system, critics = TrainingSystem(c).to(args.device), Discriminators(bf16=args.critic_bf16).to(args.device)
+    if (args.amp_bf16 or args.critic_bf16) and (torch.device(args.device).type != "cuda" or not torch.cuda.is_bf16_supported()):
+        raise ValueError("BF16 training requires a CUDA device with bfloat16 support")
+    system, critics = TrainingSystem(c, amp_bf16=args.amp_bf16).to(args.device), Discriminators(bf16=args.critic_bf16).to(args.device)
     count = sum(p.numel() for p in system.model.parameters())
     if count > 5_000_000:
         raise ValueError(f"inference parameter budget exceeded: {count:,}")
@@ -578,7 +585,7 @@ def train_run(args, world, rank, resources):
                                                              "train_utterances": len(pool), "datasets": fingerprints}, indent=2) + "\n")
         print(json.dumps({"inference_parameters": count, "training_only_parameters": sum(p.numel() for p in system.mel_head.parameters())
                           + sum(p.numel() for p in critics.parameters()), "train_utterances": len(pool), "start_step": step,
-                          "branched": bool(args.init_from), "resumed": bool(args.resume)}), flush=True)
+                          "amp_bf16": args.amp_bf16, "branched": bool(args.init_from), "resumed": bool(args.resume)}), flush=True)
     start = time.monotonic()
     system.train()
 
