@@ -446,6 +446,7 @@ def main():
                         "without marking vowel frames voiced")
     parser.add_argument("--no-preload", action="store_true", help="Load feature files lazily instead of before the first step")
     parser.add_argument("--avg-every", type=int, default=50, help="Local optimizer steps between weight averages under torchrun")
+    parser.add_argument("--nsys-steps", type=int, default=6, help="Steps captured on the rank launched with TYCI_NSYS_TRACE=1")
     parser.add_argument("--profile-steps", type=int, default=0,
                         help="After 10 warmup steps, profile this many local steps per rank and write operator timings")
     parser.add_argument("--compile-rope", action="store_true", help="Compile joint Q/K rotary embeddings during training")
@@ -477,6 +478,8 @@ def main():
         parser.error("late GAN phase must start at or after --gan-start and its ratio must be non-negative")
     if args.opus_cuda and (not args.no_cache or not args.loader_workers or torch.device(args.device).type != "cuda"):
         parser.error("--opus-cuda needs CUDA, --no-cache and positive --loader-workers")
+    if args.nsys_steps < 1:
+        parser.error("--nsys-steps must be positive")
     if args.opus_read_workers < 1:
         parser.error("--opus-read-workers must be positive")
     if args.prefetch_collate and args.loader_workers < 1:
@@ -793,7 +796,7 @@ def train_run(args, world, rank, resources):
         if clip_cache is not None:
             metrics["clip_cache_hit_fraction"], metrics["clip_cache_gib"] = clip_cache.stats()
         step += 1
-        if nsight and step == profile_start + 6:
+        if nsight and step == min(profile_start + args.nsys_steps, args.steps):
             torch.cuda.synchronize()
             torch.cuda.cudart().cudaProfilerStop()
         for key, value in metrics.items():
