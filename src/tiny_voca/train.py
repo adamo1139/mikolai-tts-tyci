@@ -35,6 +35,17 @@ WEIGHTS = {"duration": 1.0, "pause": 1.0, "pitch": 2.0, "pitch_spread": 2.0, "vo
 SEMITONES = 12 / math.log(2)
 
 
+def console_metrics(record):
+    """Keep the flat console JSON readable without rounding stored metrics."""
+    def scalar(value):
+        if isinstance(value, float) and math.isfinite(value):
+            number = f"{value:.5f}".rstrip("0").rstrip(".")
+            return "0" if number == "-0" else number
+        return json.dumps(value)
+
+    return "{" + ", ".join(f"{json.dumps(k)}: {scalar(v)}" for k, v in record.items()) + "}"
+
+
 def plan_opus_batches(train, next_batch, batch_size, available, cache, fallback_cache, db):
     batches, states, ready, missing, paths = [], [], {}, {}, {}
     queued, recovered = set(), {}
@@ -110,7 +121,11 @@ def prepared_opus_stream(train, next_batch, steps, workers, cache, device, fallb
                         item = train.prepare_item(index, pcm, row=row)
                         return cache.store(index, item) if cache is not None else item
 
-                    for batch, state in zip(batches, states):
+                    # A plan can straddle two CUDA launches. Drop consumed
+                    # views promptly so they cannot pin the previous launch.
+                    last_use = {idx: n for n, batch in enumerate(batches) for idx in batch}
+                    last_load = {path: idx for idx, path in paths.items()}
+                    for n, (batch, state) in enumerate(zip(batches, states)):
                         needed = [i for i in dict.fromkeys(batch) if i in missing]
                         for index in needed:
                             if index in paths:
@@ -122,7 +137,15 @@ def prepared_opus_stream(train, next_batch, steps, workers, cache, device, fallb
                         ready.update(zip(needed, prepared))
                         for index in needed:
                             del missing[index]
-                        yield [ready[i] for i in batch], state
+                            path = paths.get(index)
+                            if path is not None and last_load[path] == index:
+                                del waves[path]
+                        output = [ready[i] for i in batch]
+                        for index in batch:
+                            if last_use[index] == n:
+                                ready.pop(index, None)
+                        yield output, state
+                        del output
                     waves.clear()
                     ready.clear()
                     plans.popleft()
@@ -486,6 +509,8 @@ def main():
                         help="After 10 warmup steps, profile this many local steps per rank and write operator timings")
     parser.add_argument("--compile-rope", action="store_true", help="Compile joint Q/K rotary embeddings during training")
     parser.add_argument("--amp-bf16", action="store_true", help="Use CUDA BF16 autocast for generator training layers")
+    parser.add_argument("--cuda-prosody", action="store_true",
+                        help="Prepare compact pitch, voicing and energy targets in batches on CUDA using Triton")
     parser.add_argument("--critic-bf16", action="store_true", help="Run CUDA discriminator convolutions in bfloat16")
     parser.add_argument("--opus-cuda", action="store_true", help="Decode compact training Opus in the per-rank prefetch queue")
     parser.add_argument("--fused-opus-resample", action="store_true", help="Resample compact mono Opus for 24 kHz training in one Triton kernel per batch")
@@ -525,6 +550,8 @@ def main():
         parser.error("--opus-resident-mib requires a nonnegative budget and --fused-opus-resample")
     if args.fused_opus_resample and not args.opus_cuda:
         parser.error("--fused-opus-resample requires --opus-cuda")
+    if args.cuda_prosody and torch.device(args.device).type != "cuda":
+        parser.error("--cuda-prosody requires CUDA")
     if args.opus_cuda and (not args.no_cache or not args.loader_workers or torch.device(args.device).type != "cuda"):
         parser.error("--opus-cuda needs CUDA, --no-cache and positive --loader-workers")
     if args.fft_block_rows < 0 or (args.fft_block_rows and torch.device(args.device).type != "cuda"):
@@ -588,7 +615,7 @@ def train_run(args, world, rank, resources):
     torch.backends.cuda.matmul.allow_tf32 = True
     torch.backends.cudnn.allow_tf32 = True
     train = AnnotatedDataset(args.train, c, cache=not args.no_cache, voiced_vowels=not args.recorded_voicing,
-                             fused_opus_resample=args.fused_opus_resample)
+                             fused_opus_resample=args.fused_opus_resample, cuda_prosody=args.cuda_prosody)
     validation = AnnotatedDataset(args.validation, c, voiced_vowels=not args.recorded_voicing)
     check_leakage(train, validation)
     if train.annotation != validation.annotation:
@@ -737,6 +764,7 @@ def train_run(args, world, rank, resources):
                           + (sum(p.numel() for p in critics.parameters()) if critics is not None else 0),
                           "train_utterances": len(pool), "start_step": step, "gan_start": args.gan_start,
                           "sample_every": args.sample_every if args.wandb else None,
+                          "cuda_prosody": args.cuda_prosody,
                           "fft_block_rows": args.fft_block_rows, "compile_rope": args.compile_rope, "amp_bf16": args.amp_bf16, "branched": bool(args.init_from), "resumed": bool(args.resume)}), flush=True)
     start = time.monotonic()
     system.train()
@@ -850,8 +878,8 @@ def train_run(args, world, rank, resources):
                 padded_jobs[i].result()
             prefill_seconds = time.monotonic() - prefill_start
             if rank == 0:
-                print(json.dumps({"pad_ahead": pad_depth, "primed_batches": prime,
-                                  "rank0_prefill_seconds": prefill_seconds}), flush=True)
+                print(console_metrics({"pad_ahead": pad_depth, "primed_batches": prime,
+                                       "rank0_prefill_seconds": prefill_seconds}), flush=True)
     profile_start = step + 10
     profiler = None
     stop_requested = False
@@ -1002,7 +1030,7 @@ def train_run(args, world, rank, resources):
                         run.log({**record, **listening_samples(system.model)})
                     else:
                         run.log(record)
-                print(json.dumps(record), flush=True)
+                print(console_metrics(record), flush=True)
             window, window_steps, window_start = defaultdict(float), 0, time.monotonic()
             cpu_start = time.process_time()
         if should_stop:

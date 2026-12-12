@@ -64,6 +64,7 @@ class ResidentQueue:
 
 class GroupReader:
     """One reader per decode iterator. Consecutive clips share one allocation."""
+    host_chunk_bytes = 32 * 2**20
     def __init__(self, queue):
         self.queue = queue
         self.root = self.group = self.host = None
@@ -77,6 +78,13 @@ class GroupReader:
             self.root, self.group, self.host = root, None, None
             self.group = self.queue.admit(root)
         start = (pcm.data.ptr - root.data.ptr) // pcm.itemsize
+        # A previous group may have retired while the trainer consumed a
+        # host chunk. Retry before copying more PCM through system RAM.
+        outside = self.host is None or start < self.host_start or start + pcm.size > self.host_start + self.host.size
+        if outside and self.host is not None and pcm.shape[1] == 1 and root.data.mem.size <= self.queue.budget:
+            self.group = self.queue.admit(root)
+            if self.group is not None:
+                self.host = None
         if self.group is not None and pcm.shape[1] == 1:
             self.queue.resident_clips += 1
             return PCMView(self.group, start, pcm.shape[0])
@@ -84,9 +92,9 @@ class GroupReader:
         if self.group is not None:
             return pcm.get()  # stereo uses the existing downmix
         # Mirror opus_gpu's bounded host transfers if the device queue is full.
-        if self.host is None or start < self.host_start or start + pcm.size > self.host_start + self.host.size:
+        if outside:
             self.host_start = start
-            count = max(32 * 2**20 // pcm.itemsize, pcm.size)
+            count = max(self.host_chunk_bytes // pcm.itemsize, pcm.size)
             self.host = root.reshape(-1)[start:start + count].get()
         offset = start - self.host_start
         return self.host[offset:offset + pcm.size].reshape(pcm.shape)

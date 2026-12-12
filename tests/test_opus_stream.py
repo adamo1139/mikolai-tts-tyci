@@ -10,6 +10,39 @@ from tiny_voca.train import prepared_opus_stream
 
 
 class StreamingDecodeTest(unittest.TestCase):
+    def test_release_consumed_views_and_reuse_duplicate_index_and_path(self):
+        import weakref
+
+        class View:
+            pass
+
+        files = [Path(name) for name in ("once.ogg", "shared.ogg", "shared.ogg", "last.ogg")]
+        train = SimpleNamespace(rows=[{"path": "clip.npy", "audio_path": str(p)} for p in files],
+                                prepare_item=lambda i, pcm, *, row: pcm)
+        cache = SimpleNamespace(connect=lambda: SimpleNamespace(close=lambda: None), lookup=lambda db, paths: {})
+        source = iter([([0, 1, 0], 1), ([1, 2], 2), ([3], 3)])
+        views = []
+
+        def decode(device, requests, *args):
+            for dest, path in requests:
+                dest[path] = View()
+                views.append(weakref.ref(dest[path]))
+                yield
+
+        with patch("tiny_voca.audio.stream_opus", decode):
+            stream = prepared_opus_stream(train, source.__next__, 3, None, None, 0, cache, 16, 1)
+            first, _ = next(stream)
+            self.assertIs(first[0], first[2])
+            del first
+            second, _ = next(stream)
+            self.assertIsNone(views[0]())
+            self.assertIs(second[0], second[1])
+            del second
+            next(stream)
+            self.assertIsNone(views[1]())
+            self.assertEqual(len(views), 3)
+            stream.close()
+
     def run_stream(self, bad=None, recovered=(), start=0, batch_size=8, total=31):
         calls = []
         groups = []

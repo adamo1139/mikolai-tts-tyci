@@ -1,5 +1,6 @@
 """Reconstruct compact acoustic targets from their original recordings."""
 from functools import lru_cache
+from io import BytesIO
 
 import numpy as np
 import torch
@@ -16,11 +17,33 @@ def load_prosody(path):
     return torch.load(path, map_location="cpu", weights_only=True)["prosody"]
 
 
-def load_features(path, row, config, pcm=None, *, defer_resample=False):
+@lru_cache(maxsize=4096)
+def _compact_header(frames):
+    # Compare the complete header, including dtype, shape and memory order.
+    stream = BytesIO()
+    np.lib.format.write_array_header_1_0(
+        stream, {"descr": "<f2", "fortran_order": False, "shape": (frames, 3)})
+    return stream.getvalue()
+
+
+def _compact_raw(path, frames):
+    header = _compact_header(frames)
+    with path.open("rb") as stream:
+        if stream.read(len(header)) == header:
+            data = np.empty((frames, 3), dtype="<f2")
+            if stream.readinto(data) != data.nbytes:
+                raise ValueError(f"truncated compact features: {path.name}")
+            return torch.from_numpy(data)
+    # Other NumPy header versions, dtypes and memory orders remain valid.
+    return load_prosody(path)
+
+
+def load_features(path, row, config, pcm=None, *, defer_resample=False, defer_targets=False):
     if path.suffix != ".npy":
         return torch.load(path, map_location="cpu", weights_only=True)
     audio = compact_audio(row, config, pcm, defer_resample=defer_resample)
-    return {**audio, "prosody": load_prosody(path)}
+    raw = _compact_raw(path, row["frames"]) if defer_targets else load_prosody(path)
+    return {**audio, "prosody": raw}
 
 
 def compact_audio(row, config, pcm, *, defer_resample):

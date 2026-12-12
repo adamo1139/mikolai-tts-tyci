@@ -79,7 +79,7 @@ class DeviceDecodeTest(TestCase):
                 row.update(path=row["id"] + ".npy", audio_path=str(root / (row["id"] + ".ogg")))
                 np.save(root / "features" / row["path"], np.zeros((row["frames"], 3), dtype=np.float16))
             manifest = write_annotations(root, config, "train", count=4, edit=compact)
-            train = AnnotatedDataset(manifest, config, cache=False, fused_opus_resample=True)
+            train = AnnotatedDataset(manifest, config, cache=False, fused_opus_resample=True, cuda_prosody=True)
             sizes = {Path(row["audio_path"]): row["frames"] * 2 * config.hop for row in train.rows}
 
             def decode(paths, **kwargs):
@@ -104,11 +104,33 @@ class DeviceDecodeTest(TestCase):
                             self.assertTrue(all(isinstance(x["pcm48"], PCMView) for x in items))
                             batch = finish_batch(pad_batch(items), "cuda")
                             self.assertTrue(batch["mel"].isfinite().all())
+                            self.assertEqual(batch["prosody"].dtype, torch.float32)
+                            self.assertEqual(batch["pitch_trusted"].count_nonzero().item(), 0)
                     finally:
                         decoder.submit(batches.close).result()
                 self.assertEqual(resident.spilled_clips, 0)
             finally:
                 resident.close()
+
+    def test_spilled_launch_can_return_to_device_between_chunks(self):
+        import cupy
+        with cupy.cuda.Stream(non_blocking=True):
+            first = cupy.arange(2048, dtype=cupy.int16)
+            second = cupy.arange(2048, dtype=cupy.int16)
+            pool = ResidentQueue(first.data.mem.size)
+            reader = GroupReader(pool)
+            reader.host_chunk_bytes = 128
+            hold = reader.take(first[:32, None])
+            self.assertIsInstance(hold, PCMView)
+            spilled = reader.take(second[10:20, None])
+            np.testing.assert_array_equal(spilled.ravel(), np.arange(10, 20))
+            del hold
+            view = reader.take(second[100:120, None])
+            self.assertIsInstance(view, PCMView)
+            self.assertEqual((view.start, view.length), (100, 20))
+            self.assertLessEqual(pool.peak_bytes, pool.budget)
+            self.assertEqual((pool.resident_clips, pool.spilled_clips), (2, 1))
+            pool.close()
 
     def test_byte_budget_spill_and_reuse(self):
         import cupy

@@ -25,6 +25,15 @@ RECIPE = {"learning_rate": 1e-3, "warmup": 2, "lr_half_life": 1000.0, "grad_clip
 
 
 class ModelTests(unittest.TestCase):
+    def test_console_precision_leaves_metrics_untouched(self):
+        from tiny_voca.train import console_metrics
+        record = {"step": 314250, "loss": 8.035268654823303, "lr": 0.0006,
+                  "wait": 0.00001378, "tiny": -0.0000001, "frames": 11658675.0}
+        line = console_metrics(record)
+        self.assertIn('"wait": 0.00001', line)
+        self.assertEqual(json.loads(line), {**record, "loss": 8.03527, "wait": 0.00001, "tiny": 0})
+        self.assertEqual(record["loss"], 8.035268654823303)
+
     @classmethod
     def setUpClass(cls):
         torch.set_num_threads(1)

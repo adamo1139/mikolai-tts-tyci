@@ -167,7 +167,8 @@ class IndexedManifest:
 
 
 class AnnotatedDataset:
-    def __init__(self, manifest, config, acoustic_root=None, cache=True, voiced_vowels=False, fused_opus_resample=False):
+    def __init__(self, manifest, config, acoustic_root=None, cache=True, voiced_vowels=False, fused_opus_resample=False,
+                 cuda_prosody=False):
         self.manifest = Path(manifest)
         metadata_path = self.manifest.parent / "annotations.json"
         if not metadata_path.exists():
@@ -186,12 +187,15 @@ class AnnotatedDataset:
         else:
             self.rows = IndexedManifest(self.manifest)
         self.config = config
+        self.cuda_prosody = cuda_prosody
         if not self.rows:
             raise ValueError("empty dataset")
         frontend = frontend_fingerprint()
         ids = set()
         self.lengths = []
         for row in self.rows:
+            if cuda_prosody and not row["path"].endswith(".npy"):
+                raise ValueError("--cuda-prosody requires compact .npy training features")
             if row["id"] in ids:
                 raise ValueError("duplicate IDs in manifest")
             ids.add(row["id"])
@@ -238,13 +242,18 @@ class AnnotatedDataset:
         path = (self.root / row["path"]).resolve()
         if not path.is_relative_to(self.root):
             raise ValueError("feature file escapes the acoustic root")
-        stored = load_features(path, row, c, pcm, defer_resample=self.fused_opus_resample)
+        stored = load_features(path, row, c, pcm, defer_resample=self.fused_opus_resample,
+                               defer_targets=self.cuda_prosody)
         t = row["frames"]
         if (("mel" in stored and stored["mel"].shape != (t, c.n_mels)) or stored["prosody"].shape != (t, 3)
                 or ("wave" in stored and stored["wave"].shape != (t * c.hop,))):
             raise ValueError(f"feature dimensions differ from the manifest: {path.name}")
         raw = stored["prosody"]
-        if path.suffix == ".npy":
+        if self.cuda_prosody:
+            if not np.isfinite(raw.numpy()).all():
+                raise ValueError("non-finite features")
+            prosody = raw
+        elif path.suffix == ".npy":
             prosody, trusted = compact_targets(raw, row, c, self.voiced_vowels)
         else:
             if not torch.isfinite(raw).all():
@@ -262,8 +271,12 @@ class AnnotatedDataset:
             "tokens": torch.tensor(row["tokens"], dtype=torch.long), "stress": torch.tensor(row["stress"], dtype=torch.long),
             "durations": torch.tensor(row["durations"], dtype=torch.long), "speaker": c.speakers.index(row["speaker"]),
             wave_key: stored[wave_key], **({"mel": stored["mel"]} if "mel" in stored else {"mel_config": c}),
-            "prosody": prosody, "pitch_trusted": trusted,
+            "prosody": prosody,
         }
+        if self.cuda_prosody:
+            item["cuda_prosody"] = self.voiced_vowels
+        else:
+            item["pitch_trusted"] = trusted
         if self._cache is not None:
             self._cache[index] = item
         return item
@@ -271,7 +284,16 @@ class AnnotatedDataset:
 
 def pad_batch(items):
     batch = {key: pad_sequence([x[key] for x in items], batch_first=True)
-             for key in ("tokens", "stress", "durations", "prosody", "pitch_trusted")}
+             for key in ("tokens", "stress", "durations")}
+    tracks = [x["prosody"] for x in items]
+    if "cuda_prosody" in items[0]:
+        batch["cuda_prosody"] = items[0]["cuda_prosody"]
+        # pad_sequence uses the first dtype. Never downcast a mixed batch.
+        if tracks[0].dtype == torch.float16 and any(x.dtype != torch.float16 for x in tracks):
+            tracks[0] = tracks[0].float()
+    else:
+        batch["pitch_trusted"] = pad_sequence([x["pitch_trusted"] for x in items], batch_first=True)
+    batch["prosody"] = pad_sequence(tracks, batch_first=True)
     batch["token_lengths"] = torch.tensor([x["tokens"].numel() for x in items])
     batch["frame_lengths"] = torch.tensor([x["prosody"].shape[0] for x in items])
     if any(x["durations"].shape != x["tokens"].shape or x["tokens"].numel() == 0 for x in items):
@@ -329,7 +351,11 @@ def pad_batch(items):
 
 def finish_batch(padded, device):
     tensors, config = padded
-    batch = {key: value.to(device, non_blocking=True) for key, value in tensors.items() if key != "pcm_sources"}
+    batch = {key: value.to(device, non_blocking=True) for key, value in tensors.items()
+             if key not in ("pcm_sources", "cuda_prosody")}
+    if "cuda_prosody" in tensors:
+        from .prosody_cuda import cuda_targets
+        batch["prosody"], batch["pitch_trusted"] = cuda_targets(batch, config, tensors["cuda_prosody"])
     if "pcm_sources" in tensors:
         from .opus_resample import resample_groups
         width = batch["prosody"].shape[1] * config.hop
