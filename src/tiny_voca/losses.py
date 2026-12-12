@@ -49,7 +49,7 @@ class SpectralLoss(nn.Module):
         fft, hop, _ = self.mel
         return torch.log((self.filters @ magnitude(wave, fft, hop, getattr(self, f"window_{fft}"))).clamp_min(1e-5))
 
-    def forward(self, predicted, target, lengths):
+    def forward(self, predicted, target, lengths, active=None):
         total = predicted.new_zeros((), dtype=torch.float32)
         mel_inputs = None
         for fft, hop in self.resolutions:
@@ -61,7 +61,7 @@ class SpectralLoss(nn.Module):
             logarithmic = ((p.clamp_min(1e-5).log() - t.clamp_min(1e-5).log()).abs() * mask).sum() / (mask.sum() * p.shape[1]).clamp_min(1)
             # Spectral convergence per utterance; the floor keeps silent input finite.
             convergence = (((p - t).square() * mask).sum((1, 2)) + 1e-9).sqrt() / (t.square() * mask).sum((1, 2)).sqrt().clamp_min(1.0)
-            total = total + logarithmic + convergence.mean()
+            total = total + logarithmic + (convergence.mean() if active is None else masked_mean(convergence, active))
         hop = self.mel[1]
         if mel_inputs is None:
             p, t = self.log_mel(predicted), self.log_mel(target)

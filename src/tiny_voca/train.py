@@ -48,6 +48,7 @@ def console_metrics(record):
 
 def plan_opus_batches(train, next_batch, batch_size, available, cache, fallback_cache, db):
     batches, states, ready, missing, paths = [], [], {}, {}, {}
+    packed = getattr(train, "packed", None)
     queued, recovered = set(), {}
     sampled = 0
     while len(batches) < available:
@@ -64,6 +65,12 @@ def plan_opus_batches(train, next_batch, batch_size, available, cache, fallback_
                 ready[index] = item
                 if not cache.targets_only or "wave" in item:
                     continue
+            if packed is not None:
+                missing[index] = None
+                if packed.is_opus(index):
+                    paths[index] = index
+                    new_paths.add(index)
+                continue
             row = train.rows[index]
             missing[index] = row
             if row["path"].endswith(".npy"):
@@ -72,7 +79,8 @@ def plan_opus_batches(train, next_batch, batch_size, available, cache, fallback_
                     paths[index] = path
                     new_paths.add(path)
         new_paths.difference_update(queued, recovered)
-        recovered.update(fallback_cache.lookup(db, list(new_paths)))
+        if packed is None:
+            recovered.update(fallback_cache.lookup(db, list(new_paths)))
         queued.update(new_paths.difference(recovered))
         if not queued or len(queued) >= batch_size or sampled >= 2 * batch_size:
             break
@@ -84,7 +92,8 @@ def prepared_opus_stream(train, next_batch, steps, workers, cache, device, fallb
     from .audio import stream_opus
 
     plans = deque()
-    with closing(fallback_cache.connect()) as db:
+    packed = getattr(train, "packed", None)
+    with closing(fallback_cache.connect()) if packed is None else nullcontext() as db:
         def add_plan():
             nonlocal steps
             plan = plan_opus_batches(train, next_batch, batch_size, steps, cache, fallback_cache, db)
@@ -107,13 +116,17 @@ def prepared_opus_stream(train, next_batch, steps, workers, cache, device, fallb
 
         while plans or steps:
             first = plans[0] if plans else add_plan()
-            with closing(stream_opus(device, requests(first), fallback_cache, db, batch_size, readers, resident_queue)) as decoded:
+            stream = (packed.decode(device, requests(first), batch_size, resident_queue) if packed is not None
+                      else stream_opus(device, requests(first), fallback_cache, db, batch_size, readers, resident_queue))
+            with closing(stream) as decoded:
                 while plans:
                     batches, states, ready, missing, paths, waves = plans[0]
                     needs_decode = any(path not in waves for path in paths.values())
 
                     def prepare(index):
                         pcm = waves[paths[index]] if index in paths else None
+                        if packed is not None:
+                            return packed.item(index, pcm)
                         row = missing[index]
                         if index in ready:
                             audio = compact_audio(row, train.config, pcm, defer_resample=train.fused_opus_resample)
@@ -170,7 +183,7 @@ class TrainingSystem(nn.Module):
         self.mel_head = nn.Linear(config.channels, config.n_mels)   # auxiliary, not exported
         self.spectral = SpectralLoss(config.sample_rate)
 
-    def objective(self, batch, teacher_probability, weights=WEIGHTS, random_phase=True, *, validated=False):
+    def objective(self, batch, teacher_probability, weights=WEIGHTS, random_phase=True, *, validated=False, padded_rows=False):
         """Loss on full utterances. Returns ``(loss, terms, auxiliary)``.
 
         ``teacher_probability`` is the per-utterance chance that the acoustic
@@ -185,9 +198,11 @@ class TrainingSystem(nn.Module):
             output = m.duration(hidden, token_mask).float()
         # Length is learned only where a token has frames; whether a pause-capable
         # token has any is a separate yes/no target.
+        active = batch["frame_lengths"] > 0 if padded_rows else None
+        valid_tokens = token_mask & active[:, None] if padded_rows else token_mask
         present = batch["durations"] > 0
-        duration = masked_mean((output[..., 0] - torch.log1p(batch["durations"].float())).square(), token_mask & present)
-        pausable = token_mask & ~m.phone_tokens[batch["tokens"]]
+        duration = masked_mean((output[..., 0] - torch.log1p(batch["durations"].float())).square(), valid_tokens & present)
+        pausable = valid_tokens & ~m.phone_tokens[batch["tokens"]]
         pause = masked_mean(F.binary_cross_entropy_with_logits(output[..., 1], present.float(), reduction="none"), pausable)
         with torch.autocast("cuda", dtype=torch.bfloat16, enabled=self.amp_bf16 and self.training):
             frames, frame_mask, lengths = m.expand(hidden, batch["durations"], token_mask, batch["speakers"],
@@ -196,6 +211,10 @@ class TrainingSystem(nn.Module):
             raise ValueError("durations do not sum to the acoustic frame count")
         with torch.autocast("cuda", dtype=torch.bfloat16, enabled=self.amp_bf16 and self.training):
             prosody_hidden, prediction = m.predict_prosody(frames, frame_mask)
+        # Keep a valid attention key in each dummy row throughout the model.
+        decode_mask = frame_mask
+        if padded_rows:
+            frame_mask = frame_mask & active[:, None]
         prediction, target = prediction.float(), batch["prosody"]
         trusted = batch["pitch_trusted"]
         # Recorded pitch counts fully; interpolated stretches only keep the curve continuous.
@@ -212,13 +231,17 @@ class TrainingSystem(nn.Module):
         teacher = torch.rand(len(lengths), device=lengths.device) < teacher_probability
         condition = torch.where(teacher[:, None, None], target, m.hard_prosody(prediction.detach()))
         with torch.autocast("cuda", dtype=torch.bfloat16, enabled=self.amp_bf16 and self.training):
-            acoustic = m.decode(prosody_hidden, condition.to(prosody_hidden.dtype), frame_mask)
+            acoustic = m.decode(prosody_hidden, condition.to(prosody_hidden.dtype), decode_mask)
             mel_prediction = self.mel_head(acoustic).float()
         mel_target = (batch["mel"] - c.mel_mean) / c.mel_scale
         mel_head = masked_mean((mel_prediction - mel_target).abs().mean(-1), frame_mask)
         phase = 2 * math.pi * torch.rand(len(lengths), device=lengths.device) if random_phase else None
         wave = m.vocoder(acoustic, m.frequency(target[..., 0]), lengths, phase=phase)
-        stft, mel = self.spectral(wave, batch["wave"], lengths * c.hop)
+        stft, mel = self.spectral(wave, batch["wave"], batch["frame_lengths"] * c.hop, active)
+
+        def row_mean(values):
+            return masked_mean(values, active) if padded_rows else values.mean()
+
         terms = dict(duration=duration, pause=pause, pitch=pitch, pitch_spread=pitch_spread, voicing=voicing, energy=energy,
                      mel_head=mel_head)
         auxiliary_loss = sum(weights[name] * value for name, value in terms.items())
@@ -231,14 +254,14 @@ class TrainingSystem(nn.Module):
             predicted_frames = predicted.sum(1)
             pause_frames = (batch["durations"] * pausable).sum().clamp_min(1)
             terms.update(
-                base_loss=loss.detach(), teacher_fraction=teacher.float().mean(),
+                base_loss=loss.detach(), teacher_fraction=row_mean(teacher.float()),
                 pitch_error_semitones=SEMITONES * masked_mean((prediction[..., 0] - target[..., 0]).abs(), voiced),
                 pitch_spread_ratio=masked_mean(predicted_spread / recorded_spread.clamp_min(1e-3), enough),
                 voicing_accuracy=masked_mean(((prediction[..., 1] > 0) == target[..., 1].bool()).float(), frame_mask),
                 pause_accuracy=masked_mean(((output[..., 1] > 0) == present).float(), pausable),
                 pause_length_ratio=(predicted * pausable).sum() / pause_frames,
-                duration_length_ratio=(predicted_frames / lengths).mean(),
-                duration_length_error=((predicted_frames - lengths).abs() / lengths).mean())
+                duration_length_ratio=row_mean(predicted_frames / lengths),
+                duration_length_error=row_mean((predicted_frames - lengths).abs() / lengths))
         return loss, terms, {"wave": wave, "reconstruction": reconstruction, "auxiliary_loss": auxiliary_loss}
 
 
@@ -264,14 +287,19 @@ def teacher_probability(step, hold, ramp, final, until=None):
     return 1.0 if step < hold else max(final, 1.0 - (1.0 - final) * (step - hold) / max(ramp, 1))
 
 
-def optimize_step(system, critics, optimizer, critic_optimizer, batch, step, recipe, *, metric_window=None):
+def optimize_step(system, critics, optimizer, critic_optimizer, batch, step, recipe, *, metric_window=None, graphs=None):
     weights = recipe["weights"]
     start = (recipe.get("branched_from") or {}).get("step", 0)
     for group in optimizer.param_groups:
         group["lr"] = learning_rate(step, recipe["learning_rate"], recipe["warmup"], recipe["lr_half_life"], start)
     optimizer.zero_grad(set_to_none=True)
     probability = teacher_probability(step, recipe["teacher_hold"], recipe["teacher_ramp"], recipe["teacher_final"], recipe.get("teacher_until"))
-    loss, metrics, auxiliary = system.objective(batch, probability, weights, validated=metric_window is not None)
+    replay = graphs.run(system, batch, probability, weights) if graphs is not None else None
+    if replay is None:
+        loss, metrics, auxiliary = system.objective(batch, probability, weights, validated=metric_window is not None)
+    else:
+        loss, terms = replay
+        metrics = terms.copy()
     if recipe["gan_start"] is not None and step >= recipe["gan_start"]:
         for group in critic_optimizer.param_groups:
             group["lr"] = learning_rate(step, recipe["learning_rate"], 1, recipe["lr_half_life"], start)
@@ -314,7 +342,7 @@ def optimize_step(system, critics, optimizer, critic_optimizer, batch, step, rec
             torch.autograd.backward((auxiliary["auxiliary_loss"], wave), (None, wave_gradient))
         finally:
             critics.requires_grad_(True)
-    else:
+    elif replay is None:
         with torch.cuda.nvtx.range("training/backward") if fft_trace.active else nullcontext():
             loss.backward()
     grad = nn.utils.clip_grad_norm_(system.parameters(), recipe["grad_clip"], error_if_nonfinite=True)
@@ -512,6 +540,8 @@ def main():
     parser.add_argument("--cuda-prosody", action="store_true",
                         help="Prepare compact pitch, voicing and energy targets in batches on CUDA using Triton")
     parser.add_argument("--critic-bf16", action="store_true", help="Run CUDA discriminator convolutions in bfloat16")
+    parser.add_argument("--packed-train", type=Path, help="Indexed training snapshot built by tiny_voca.pack")
+    parser.add_argument("--graph-buckets", help="CUDA graph shapes, e.g. 64x640x160 or auto with --packed-train")
     parser.add_argument("--opus-cuda", action="store_true", help="Decode compact training Opus in the per-rank prefetch queue")
     parser.add_argument("--fused-opus-resample", action="store_true", help="Resample compact mono Opus for 24 kHz training in one Triton kernel per batch")
     parser.add_argument("--opus-resident-mib", type=int, default=0, help="Per-rank byte budget in MiB for retained decoder outputs (0 uses host PCM)")
@@ -546,6 +576,12 @@ def main():
         args.gan_ratio = 0.0
     if args.gan_change_step is not None and (args.gan_change_step < args.gan_start or args.gan_late_ratio < 0):
         parser.error("late GAN phase must start at or after --gan-start and its ratio must be non-negative")
+    if args.packed_train and not (args.cuda_prosody and args.fused_opus_resample):
+        parser.error("--packed-train needs --cuda-prosody and --fused-opus-resample")
+    if args.graph_buckets == "auto" and not args.packed_train:
+        parser.error("--graph-buckets auto requires --packed-train")
+    if args.graph_buckets and not (args.no_gan and args.fft_block_rows and torch.device(args.device).type == "cuda"):
+        parser.error("--graph-buckets needs --no-gan, CUDA and positive --fft-block-rows")
     if args.opus_resident_mib < 0 or (args.opus_resident_mib and not args.fused_opus_resample):
         parser.error("--opus-resident-mib requires a nonnegative budget and --fused-opus-resample")
     if args.fused_opus_resample and not args.opus_cuda:
@@ -616,6 +652,9 @@ def train_run(args, world, rank, resources):
     torch.backends.cudnn.allow_tf32 = True
     train = AnnotatedDataset(args.train, c, cache=not args.no_cache, voiced_vowels=not args.recorded_voicing,
                              fused_opus_resample=args.fused_opus_resample, cuda_prosody=args.cuda_prosody)
+    if args.packed_train:
+        from .pack import PackedInputs
+        train.packed = PackedInputs(args.packed_train, train)
     validation = AnnotatedDataset(args.validation, c, voiced_vowels=not args.recorded_voicing)
     check_leakage(train, validation)
     if train.annotation != validation.annotation:
@@ -764,7 +803,7 @@ def train_run(args, world, rank, resources):
                           + (sum(p.numel() for p in critics.parameters()) if critics is not None else 0),
                           "train_utterances": len(pool), "start_step": step, "gan_start": args.gan_start,
                           "sample_every": args.sample_every if args.wandb else None,
-                          "cuda_prosody": args.cuda_prosody,
+                          "cuda_prosody": args.cuda_prosody, "graph_buckets": args.graph_buckets,
                           "fft_block_rows": args.fft_block_rows, "compile_rope": args.compile_rope, "amp_bf16": args.amp_bf16, "branched": bool(args.init_from), "resumed": bool(args.resume)}), flush=True)
     start = time.monotonic()
     system.train()
@@ -798,12 +837,21 @@ def train_run(args, world, rank, resources):
             atomic_save(state, args.output / f"step-{step:08d}.pt")
     window, window_steps, window_start = defaultdict(float), 0, time.monotonic()
     cpu_start = time.process_time()
+    graphs = None
+    if args.graph_buckets:
+        from .graphs import TrainingGraphs, recommend_bucket
+        spec = args.graph_buckets
+        if spec == "auto":
+            spec, fraction = recommend_bucket(sampler, train.packed, pool, c)
+            if rank == 0:
+                print(f"CUDA graph bucket {spec}, estimated coverage {fraction:.1%}", flush=True)
+        graphs = TrainingGraphs(spec, c, args.max_batch)
     metric_window = {}
     thermostat = Thermostat(args.max_temp, log=lambda message: print(json.dumps({"thermal": message}, ensure_ascii=False), flush=True))
     loader = resources.enter_context(ThreadPoolExecutor(args.loader_workers)) if args.loader_workers else None
 
     clip_cache = (PreparedClipCache(train, args.clip_cache_mib * 2**20, targets_only=bool(args.opus_resident_mib))
-                  if args.clip_cache_mib else None)
+                  if args.clip_cache_mib and not args.packed_train else None)
     samples = train if clip_cache is None else clip_cache
 
     resident = None
@@ -813,7 +861,7 @@ def train_run(args, world, rank, resources):
         resources.callback(resident.close)
     decoder = resources.enter_context(ThreadPoolExecutor(1)) if args.opus_cuda else None
     from .audio import OpusFallbackCache
-    fallback_cache = OpusFallbackCache(train.root, c) if decoder else None
+    fallback_cache = OpusFallbackCache(train.root, c) if decoder and not args.packed_train else None
     device_index = torch.cuda.current_device() if decoder else None
     pending = deque()
 
@@ -822,7 +870,8 @@ def train_run(args, world, rank, resources):
 
     if decoder:
         if rank == 0:
-            print(f"Opus CUDA per rank: batch_size={args.opus_decode_batch}, read_workers={args.opus_read_workers}, continuous input", flush=True)
+            source = f"pack={args.packed_train}" if args.packed_train else f"read_workers={args.opus_read_workers}"
+            print(f"Opus CUDA per rank: batch_size={args.opus_decode_batch}, {source}, continuous input", flush=True)
         target_workers = loader if args.loader_workers > 1 else None
         opus_batches = prepared_opus_stream(train, next_batch, args.steps - step, target_workers, clip_cache, device_index,
                                       fallback_cache, args.opus_decode_batch, args.opus_read_workers, resident)
@@ -923,7 +972,9 @@ def train_run(args, world, rank, resources):
             del padded
         compute_start = time.monotonic()
         with trace_range("optimize_step"):
-            metrics = optimize_step(system, critics, optimizer, critic_optimizer, batch, step, recipe, metric_window=metric_window)
+            metrics = optimize_step(system, critics, optimizer, critic_optimizer, batch, step, recipe, metric_window=metric_window, graphs=graphs)
+        if graphs is not None:
+            metrics["graph_replay_fraction"] = float(graphs.replayed)
         if args.profile_steps:
             metrics["profile_collate_host_seconds"] = compute_start - wait_start - data_wait
             metrics["profile_optimize_seconds"] = time.monotonic() - compute_start

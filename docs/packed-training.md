@@ -1,0 +1,66 @@
+# Packed Opus training and CUDA Graphs
+
+These options are independent except for automatic shape selection. They do not change the checkpoint recipe, the 50-step averaging interval, the sampler, or the optimizer. Keep the original annotations and validation files. The loader still validates both manifests and checks for overlap at startup.
+
+## Build once on rigga
+
+Use the same virtual environment and `opus_gpu` version as the existing CUDA loader. The packer uses CPU only. It reads mono Opus packets and compact NumPy features, checks them, and writes one indexed snapshot. Ogg files that require soundfile get a stored 24 kHz waveform. Check the estimated total against free space before building.
+
+```bash
+cd /media/nvme_2tb/maked/audio/syntezujemy_polska_mowe/mikolai-tts-tyci &&
+git pull --ff-only &&
+source ../trening/.venv/bin/activate &&
+export PYTHONPATH="$PWD/src${PYTHONPATH:+:$PYTHONPATH}" &&
+out=../modele/tyci_full_od287k_do350k_b40000_bs64_bez_gan_20261211_145130 &&
+ann=../dane/tyci_full_annotations_v1 &&
+python -m tiny_voca.pack --estimate --config "$out/config.json" \
+  --train "$ann/train.tyci100k.jsonl" --output ../dane/tyci_full_pack_v1
+```
+
+In the same shell, run the build. The 12 GiB reserve is an example for leaving checkpoint space. Other writers can still consume disk space.
+
+```bash
+OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 \
+nice -n 10 python -m tiny_voca.pack --config "$out/config.json" \
+  --train "$ann/train.tyci100k.jsonl" --output ../dane/tyci_full_pack_v1 \
+  --workers 4 --reserve-gib 12 --resume
+```
+
+Progress commits every 2,048 clips and at completion. Repeat the build command after an interruption. Only a completed pack is accepted for training. If source audio or features change in place, build a new directory. The pack tracks the manifest and configuration, without rehashing source files at startup.
+
+## Resume on eight cards
+
+Stop the previous trainer cleanly before resuming the same output. This example keeps the existing GAN-free recipe. The packed reader prefetches one compressed group on one thread per rank. It bypasses the per-clip cache and the ordinary Ogg reader pool.
+
+```bash
+cd /media/nvme_2tb/maked/audio/syntezujemy_polska_mowe/mikolai-tts-tyci &&
+source ../trening/.venv/bin/activate &&
+export PYTHONPATH="$PWD/src${PYTHONPATH:+:$PYTHONPATH}" &&
+export CUDA_VISIBLE_DEVICES=1,0,2,3,4,5,6,7 &&
+export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 NUMBA_NUM_THREADS=1 PYTHONUNBUFFERED=1 &&
+export NCCL_P2P_LEVEL=SYS NCCL_SHM_DISABLE=1 NCCL_CUMEM_HOST_ENABLE=0 &&
+out=../modele/tyci_full_od287k_do350k_b40000_bs64_bez_gan_20261211_145130 &&
+ann=../dane/tyci_full_annotations_v1 &&
+torchrun --standalone --nproc_per_node=8 --log-dir "$out/torchrun" --tee 3 \
+  -m tiny_voca.train --resume "$out/last.pt" --config "$out/config.json" \
+  --train "$ann/train.tyci100k.jsonl" --validation "$ann/validation.tyci100k.jsonl" \
+  --packed-train ../dane/tyci_full_pack_v1 --graph-buckets auto \
+  --output "$out" --device cuda --amp-bf16 --cuda-prosody --fft-block-rows 8192 \
+  --no-cache --loader-workers 1 --prefetch-batches 16 --prefetch-collate --pad-ahead 4 \
+  --clip-cache-mib 0 --opus-cuda --opus-decode-batch 1024 \
+  --fused-opus-resample --opus-resident-mib 1536 \
+  --avg-every 50 --batch-frames 40000 --max-batch 64 \
+  --learning-rate 0.0006 --warmup 1 --lr-half-life 0 \
+  --teacher-hold 0 --teacher-ramp 1 --teacher-final 0 \
+  --no-gan --steps 450000 --max-seconds 604800 \
+  --log-every 50 --save-every 1000 --keep-every 3000 --sample-every 10000 \
+  --wandb mikolai --wandb-name "$(basename "$out")"
+```
+
+## Measure the effect
+
+Compare `cpu_seconds_per_1000_audio`, `audio_seconds_per_second`, and `data_wait_seconds` over several steady-state windows. Test the pack alone by omitting `--graph-buckets auto`. To switch back to file loading, omit both options and restore the previous clip cache and reader counts.
+
+Automatic mode probes 1,024 batches with a separate sampler and selects one common shape. The first matching step warms up, the second captures and replays. The graph covers the forward pass, losses and backward. Clipping, optimizer steps, averaging, validation and saving remain eager. `graph_replay_fraction` reports the share of training steps replayed across ranks. A shape mismatch, over 15% extra padded frames, or insufficient estimated capture headroom keeps the batch eager. A graph reserves extra VRAM. Drop the graph flag if VRAM is tight or throughput regresses.
+
+Manual shapes use batch size, frame count and token count, e.g. `--graph-buckets 64x640x160,48x832x192`. Each shape has its own memory pool. Empty rows are masked out of losses and metrics. Extra padding can change random draws for noise, phase and dropout, so graph training may diverge numerically from the eager run.
