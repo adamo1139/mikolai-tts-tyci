@@ -265,10 +265,10 @@ class TrainingSystem(nn.Module):
         return loss, terms, {"wave": wave, "reconstruction": reconstruction, "auxiliary_loss": auxiliary_loss}
 
 
-def crops(fake, real, lengths, size, count):
+def crops(fake, real, lengths, size, count, *, shortest=None):
     """Aligned random windows [B*count, size] from generated and recorded audio,
     plus the sample indices they cover ([B, count*size])."""
-    size = min(size, int(lengths.min()))
+    size = min(size, int(lengths.min()) if shortest is None else shortest)
     start = (torch.rand(len(lengths), count, device=fake.device) * (lengths[:, None] - size + 1)).long()
     index = (start[..., None] + torch.arange(size, device=fake.device)).flatten(1)
     return fake.gather(1, index).view(-1, size), real.gather(1, index).view(-1, size), index
@@ -287,7 +287,36 @@ def teacher_probability(step, hold, ramp, final, until=None):
     return 1.0 if step < hold else max(final, 1.0 - (1.0 - final) * (step - hold) / max(ramp, 1))
 
 
-def optimize_step(system, critics, optimizer, critic_optimizer, batch, step, recipe, *, metric_window=None, graphs=None):
+def parse_gan_schedule(value):
+    """Each boundary counts completed updates, just like --gan-start."""
+    phases = []
+    for pair in value.split(","):
+        try:
+            boundary, ratio = pair.split(":")
+            boundary, ratio = int(boundary), float(ratio)
+        except ValueError:
+            raise argparse.ArgumentTypeError("expected STEP:RATIO pairs separated by commas") from None
+        if boundary < 0 or (phases and boundary <= phases[-1][0]):
+            raise argparse.ArgumentTypeError("GAN boundaries must be nonnegative and strictly increasing")
+        if not math.isfinite(ratio) or ratio < 0:
+            raise argparse.ArgumentTypeError("GAN ratios must be finite and nonnegative")
+        phases.append((boundary, ratio))
+    return phases
+
+
+def gan_ratio_at(recipe, step):
+    if recipe["gan_start"] is None or step < recipe["gan_start"]:
+        return None
+    for boundary, ratio in reversed(recipe.get("gan_schedule", ())):
+        if step >= boundary:
+            return ratio
+    if "gan_change_step" in recipe and step >= recipe["gan_change_step"]:
+        return recipe["gan_late_ratio"]
+    return recipe["gan_ratio"]
+
+
+def optimize_step(system, critics, optimizer, critic_optimizer, batch, step, recipe, *,
+                  metric_window=None, graphs=None, shortest=None):
     weights = recipe["weights"]
     start = (recipe.get("branched_from") or {}).get("step", 0)
     for group in optimizer.param_groups:
@@ -300,11 +329,13 @@ def optimize_step(system, critics, optimizer, critic_optimizer, batch, step, rec
     else:
         loss, terms = replay
         metrics = terms.copy()
-    if recipe["gan_start"] is not None and step >= recipe["gan_start"]:
+    ratio = gan_ratio_at(recipe, step)
+    if ratio is not None:
         for group in critic_optimizer.param_groups:
             group["lr"] = learning_rate(step, recipe["learning_rate"], 1, recipe["lr_half_life"], start)
         wave = auxiliary["wave"]
-        fake, real, index = crops(wave, batch["wave"], batch["frame_lengths"] * system.model.config.hop, recipe["crop_samples"], recipe["crops"])
+        fake, real, index = crops(wave, batch["wave"], batch["frame_lengths"] * system.model.config.hop,
+                                  recipe["crop_samples"], recipe["crops"], shortest=shortest)
         critic_optimizer.zero_grad(set_to_none=True)
         real_inputs = critics.prepare_inputs(real)
         fake_inputs = critics.prepare_inputs(fake)
@@ -329,13 +360,11 @@ def optimize_step(system, critics, optimizer, critic_optimizer, batch, step, rec
             reconstruction_gradient = torch.autograd.grad(auxiliary["reconstruction"], wave)[0]
             gan_gradient = torch.autograd.grad(gan, wave)[0]
             ramp = min(1.0, (step - recipe["gan_start"] + 1) / max(recipe["gan_ramp"], 1))
-            ratio = recipe["gan_ratio"]
-            if "gan_change_step" in recipe and step >= recipe["gan_change_step"]:
-                ratio = recipe["gan_late_ratio"]
             scale = (ratio * ramp * reconstruction_gradient.gather(1, index).norm() / gan_gradient.gather(1, index).norm().clamp_min(1e-12))
             scale = scale.clamp(max=recipe["gan_scale_max"]).detach()
             loss = loss + scale * gan
-            metrics.update(discriminator=d_loss, adversarial=adversarial, feature_matching=matching, gan_scale=scale, gan_ratio=scale.new_tensor(ratio))
+            metrics.update(discriminator=d_loss, adversarial=adversarial, feature_matching=matching,
+                           gan_scale=scale, gan_ratio=scale.new_full((), ratio))
             # The two waveform gradients were already computed for the adaptive scale.
             # Inject their full sum so overlapping crops keep their accumulated gradient.
             wave_gradient = reconstruction_gradient + scale * gan_gradient
@@ -494,12 +523,15 @@ def main():
     parser.add_argument("--weights", type=json.loads, default={}, help="JSON overrides for the loss weights, e.g. '{\"mel\": 5}'")
     gan = parser.add_mutually_exclusive_group()
     gan.add_argument("--gan-start", type=int, default=8000)
+    gan.add_argument("--gan-schedule", type=parse_gan_schedule, metavar="STEP:RATIO,...",
+                     help="Set the GAN gradient ratio after each completed-step boundary, without a ramp. "
+                          "Can resume --no-gan up to and including the first boundary.")
     gan.add_argument("--no-gan", action="store_true",
                      help="Disable the discriminators entirely, including when extending a pre-GAN checkpoint")
-    parser.add_argument("--gan-ratio", type=float, default=0.7, help="Adversarial gradient as a fraction of the reconstruction gradient at the waveform")
+    parser.add_argument("--gan-ratio", type=float, help="Adversarial gradient as a fraction of the reconstruction gradient at the waveform (default 0.7)")
     parser.add_argument("--gan-change-step", type=int, help="Global completed steps before switching to the late GAN ratio")
     parser.add_argument("--gan-late-ratio", type=float, help="GAN gradient ratio after --gan-change-step")
-    parser.add_argument("--gan-ramp", type=int, default=3000, help="Steps over which the adversarial term fades in while the critics warm up")
+    parser.add_argument("--gan-ramp", type=int, help="Steps over which the adversarial term fades in while the critics warm up (default 3000)")
     parser.add_argument("--feature-matching", type=float, default=30.0, help="Feature-matching weight inside the adversarial term")
     parser.add_argument("--gan-scale-max", type=float, default=2000.0)
     parser.add_argument("--crop-samples", type=int, default=8192)
@@ -558,6 +590,16 @@ def main():
     parser.add_argument("--wandb", metavar="PROJECT", help="Log training and validation metrics to this W&B project")
     parser.add_argument("--wandb-name", "--wandb_name", help="Display name of the W&B run")
     args = parser.parse_args()
+    if args.gan_schedule:
+        if any(v is not None for v in (args.gan_ratio, args.gan_ramp, args.gan_change_step, args.gan_late_ratio)):
+            parser.error("--gan-schedule replaces --gan-ratio, --gan-ramp, --gan-change-step and --gan-late-ratio")
+        args.gan_start, args.gan_ratio = args.gan_schedule[0]
+        args.gan_ramp = 1
+    else:
+        if args.gan_ratio is None:
+            args.gan_ratio = 0.7
+        if args.gan_ramp is None:
+            args.gan_ramp = 3000
     if min(args.steps, args.batch_frames, args.max_batch, args.save_every, args.keep_every,
            args.log_every, args.sample_every, args.crops, args.gan_ramp) < 1:
         parser.error("steps, batch limits and intervals must be positive")
@@ -694,6 +736,8 @@ def train_run(args, world, rank, resources):
         recipe["teacher_until"] = args.teacher_until
     if args.gan_change_step is not None:
         recipe.update(gan_change_step=args.gan_change_step, gan_late_ratio=args.gan_late_ratio)
+    if args.gan_schedule:
+        recipe["gan_schedule"] = args.gan_schedule
     recipe["voiced_vowel_targets"] = not args.recorded_voicing
     recipe["weights"] = {**WEIGHTS, **{key: float(value) for key, value in args.weights.items()}}
     if world > 1:
@@ -717,6 +761,14 @@ def train_run(args, world, rank, resources):
         compatible(state, "resumed")
         recipe["branched_from"] = state["recipe"].get("branched_from")
         previous = state["recipe"]
+        if args.gan_schedule and previous["gan_start"] is None:
+            if state["step"] > args.gan_start:
+                raise ValueError(f"cannot start GAN after {args.gan_start} completed steps: "
+                                 f"the GAN-free checkpoint already reached {state['step']}")
+            # Only the future GAN policy changes. Keep all other resume checks.
+            previous = previous.copy()
+            for key in ("gan_start", "gan_ratio", "gan_ramp", "gan_schedule"):
+                previous[key] = recipe[key]
         if args.no_gan and previous["gan_start"] is not None and state["step"] <= previous["gan_start"]:
             # Only cancel a future phase. All settings used so far must match.
             previous = previous.copy()
@@ -724,6 +776,7 @@ def train_run(args, world, rank, resources):
                 previous[key] = recipe[key]
             previous.pop("gan_change_step", None)
             previous.pop("gan_late_ratio", None)
+            previous.pop("gan_schedule", None)
         if state["datasets"] != fingerprints or previous != recipe:
             raise ValueError("resume recipe or dataset mismatch (use --init-from to branch a new run with a changed recipe)")
         system.load_state_dict(state["system"])
@@ -735,6 +788,11 @@ def train_run(args, world, rank, resources):
         if critics is None:
             # Preserve any existing state on the host without constructing a GAN.
             saved_critics, saved_critic_optimizer = state["critics"], state["critic_optimizer"]
+        elif state["critics"] is None and state["critic_optimizer"] is None and state["recipe"]["gan_start"] is None:
+            # Runs started without GAN have no critics to restore. The new
+            # critics were initialized with the same seed across all ranks.
+            if rank == 0:
+                print("Starting scheduled GAN with fresh discriminators", flush=True)
         else:
             critics.load_state_dict(state["critics"])
             critic_optimizer.load_state_dict(state["critic_optimizer"])
@@ -802,6 +860,7 @@ def train_run(args, world, rank, resources):
         print(json.dumps({"inference_parameters": count, "training_only_parameters": sum(p.numel() for p in system.mel_head.parameters())
                           + (sum(p.numel() for p in critics.parameters()) if critics is not None else 0),
                           "train_utterances": len(pool), "start_step": step, "gan_start": args.gan_start,
+                          "gan_schedule": args.gan_schedule, "critic_bf16": args.critic_bf16,
                           "sample_every": args.sample_every if args.wandb else None,
                           "cuda_prosody": args.cuda_prosody, "graph_buckets": args.graph_buckets,
                           "fft_block_rows": args.fft_block_rows, "compile_rope": args.compile_rope, "amp_bf16": args.amp_bf16, "branched": bool(args.init_from), "resumed": bool(args.resume)}), flush=True)
@@ -967,12 +1026,19 @@ def train_run(args, world, rank, resources):
             items = [samples[pool[i]] for i in sampler.next()]
         data_wait = time.monotonic() - wait_start
         with trace_range("transfer_and_mel"):
-            batch = finish_batch(padded, args.device) if pad_worker else collate(items, args.device)
-        if pad_worker:
+            if not pad_worker:
+                padded = pad_batch(items)
+            # Read the crop bound before H2D. Fetching a CUDA scalar after
+            # the forward pass would block the host on every GAN update.
+            shortest = None
+            if critics is not None and step >= args.gan_start:
+                shortest = int(padded[0]["frame_lengths"].min()) * c.hop
+            batch = finish_batch(padded, args.device)
             del padded
         compute_start = time.monotonic()
         with trace_range("optimize_step"):
-            metrics = optimize_step(system, critics, optimizer, critic_optimizer, batch, step, recipe, metric_window=metric_window, graphs=graphs)
+            metrics = optimize_step(system, critics, optimizer, critic_optimizer, batch, step, recipe,
+                                    metric_window=metric_window, graphs=graphs, shortest=shortest)
         if graphs is not None:
             metrics["graph_replay_fraction"] = float(graphs.replayed)
         if args.profile_steps:

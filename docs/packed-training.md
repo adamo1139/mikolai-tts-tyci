@@ -64,3 +64,15 @@ Compare `cpu_seconds_per_1000_audio`, `audio_seconds_per_second`, and `data_wait
 Automatic mode probes 1,024 batches with a separate sampler and selects one common shape. The first matching step warms up, the second captures and replays. The graph covers the forward pass, losses and backward. Clipping, optimizer steps, averaging, validation and saving remain eager. `graph_replay_fraction` reports the share of training steps replayed across ranks. A shape mismatch, over 15% extra padded frames, or insufficient estimated capture headroom keeps the batch eager. A graph reserves extra VRAM. Drop the graph flag if VRAM is tight or throughput regresses.
 
 Manual shapes use batch size, frame count and token count, e.g. `--graph-buckets 64x640x160,48x832x192`. Each shape has its own memory pool. Empty rows are masked out of losses and metrics. Extra padding can change random draws for noise, phase and dropout, so graph training may diverge numerically from the eager run.
+
+## Resume with scheduled GAN ratios
+
+For the 400k–500k phase, use the same packed training command with the following changes.
+
+- Remove `--no-gan` and `--graph-buckets auto`. Graph replay only covers GAN-free training.
+- Set `--steps 500000` and use `--critic-bf16` on BF16-capable CUDA devices.
+- Add `--gan-schedule 400000:0.1,410000:0.5,420000:1,430000:2,450000:5`.
+
+The first number of each pair counts completed updates. A GAN-free checkpoint at or before 400,000 is eligible. The first discriminator update is 400,001. Resuming again requires the same schedule. Existing discriminator weights and Adam state are restored when present. A checkpoint with no discriminator state gets newly initialized critics.
+
+Each ratio takes effect immediately. The schedule replaces the start, ratio, ramp and late-change flags. The trainer logs the requested waveform gradient ratio as `gan_ratio` and the adaptive loss multiplier as `gan_scale`. The latter depends on the gradient norms and the scale cap. Every active phase trains all critics, even at 0.1.
