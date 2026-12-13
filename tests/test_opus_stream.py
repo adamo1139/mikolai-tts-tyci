@@ -97,13 +97,29 @@ class StreamingDecodeTest(unittest.TestCase):
         import json
         import sys
         import tempfile
-        from threading import Event
+        from threading import Event, get_ident, local
         from helpers import small_config, write_annotations
         from tiny_voca import train
 
         # Use CPU fixtures through the real Opus worker and SQLite lifecycle.
         # Only device selection is bypassed; predecoded fixtures need no GPU.
         run = train.train_run
+        stream = train.prepared_opus_stream
+        current = local()
+        main_thread = get_ident()
+        closed = []
+
+        def bind(device):
+            self.assertNotEqual(get_ident(), main_thread)
+            current.device = device
+
+        def check_device(*args):
+            self.assertEqual(current.device, 3)
+            try:
+                yield from stream(*args)
+            finally:
+                closed.append(current.device)
+
         pad = train.pad_batch
         optimize = train.optimize_step
         fifth_padded = Event()
@@ -140,8 +156,10 @@ class StreamingDecodeTest(unittest.TestCase):
                 argv.extend(["--" + split, str(write_annotations(root, config, split))])
             with (patch.object(sys, "argv", argv), patch.object(train, "train_run", cpu_run),
                   patch.object(train, "pad_batch", watch_padding), patch.object(train, "optimize_step", check_lookahead),
-                  patch("torch.cuda.current_device", return_value=0)):
+                  patch.object(train, "prepared_opus_stream", check_device),
+                  patch("torch.cuda.current_device", return_value=3), patch("torch.cuda.set_device", bind)):
                 train.main()
+            self.assertEqual(closed, [3])
             reports = [json.loads(r) for r in (root / "out/metrics.jsonl").read_text().splitlines()]
             self.assertEqual([r["step"] for r in reports], list(range(1, 8)))
             self.assertEqual(padded_count, 7)

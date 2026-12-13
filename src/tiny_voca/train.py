@@ -918,10 +918,16 @@ def train_run(args, world, rank, resources):
         from .resident_opus import ResidentQueue
         resident = ResidentQueue(args.opus_resident_mib * 2**20)
         resources.callback(resident.close)
-    decoder = resources.enter_context(ThreadPoolExecutor(1)) if args.opus_cuda else None
+    decoder = device_index = None
+    if args.opus_cuda:
+        device_index = torch.cuda.current_device()
+        # CUDA's current device is thread-local. Bind the worker before CuPy
+        # saves its previous device, so closing the generator never restores
+        # a different rank's GPU (typically device 0).
+        decoder = resources.enter_context(ThreadPoolExecutor(
+            1, initializer=torch.cuda.set_device, initargs=(device_index,)))
     from .audio import OpusFallbackCache
     fallback_cache = OpusFallbackCache(train.root, c) if decoder and not args.packed_train else None
-    device_index = torch.cuda.current_device() if decoder else None
     pending = deque()
 
     def next_batch():
@@ -1151,6 +1157,10 @@ def train_run(args, world, rank, resources):
             window, window_steps, window_start = defaultdict(float), 0, time.monotonic()
             cpu_start = time.process_time()
         if should_stop:
+            if world > 1:
+                # gather_object only transfers state. Let rank 0 publish the
+                # final checkpoint, export and metrics before any worker exits.
+                dist.barrier(group=checkpoint_group)
             break
 
 
