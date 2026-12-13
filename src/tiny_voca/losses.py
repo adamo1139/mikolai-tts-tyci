@@ -144,14 +144,30 @@ class Discriminators(nn.Module):
         return [net.evaluate(x, features_only) for net, x in zip(self.networks, inputs)]
 
 
-def discriminator_loss(real, fake):
-    return sum((r.float()-1).square().mean() + f.float().square().mean()
+def _crop_mean(value, weights):
+    if weights is None:
+        return value.mean()
+    return (value.flatten(1).mean(1) * weights).sum()
+
+
+def discriminator_loss(real, fake, weights=None):
+    return sum(_crop_mean((r.float()-1).square(), weights) + _crop_mean(f.float().square(), weights)
                for (r, _), (f, _) in zip(real, fake)) / len(real)
 
 
-def generator_gan_loss(real, fake):
-    adversarial = sum((f.float()-1).square().mean() for f, _ in fake) / len(fake)
-    matching = sum(F.l1_loss(f.float(), r.detach().float())
-                   for (_, rs), (_, fs) in zip(real, fake) for r, f in zip(rs, fs))
-    matching = matching / sum(len(fs) for _, fs in fake)
-    return adversarial, matching
+def generator_gan_loss(real, fake, weights=None, *, fused=False):
+    adversarial = sum(_crop_mean((f.float()-1).square(), weights) for f, _ in fake) / len(fake)
+    if fused:
+        from .feature_matching import feature_l1
+        if weights is None:
+            rows = len(fake[0][0])
+            weights = fake[0][0].new_full((rows,), 1 / rows, dtype=torch.float32)
+    def distance(f, r):
+        if fused:
+            return feature_l1(f, r, weights)
+        if weights is None:
+            return F.l1_loss(f.float(), r.detach().float())
+        return _crop_mean((f.float() - r.detach().float()).abs(), weights)
+
+    matching = sum(distance(f, r) for (_, rs), (_, fs) in zip(real, fake) for r, f in zip(rs, fs))
+    return adversarial, matching / sum(len(fs) for _, fs in fake)

@@ -25,7 +25,8 @@ from . import fft_trace, fft_blocks
 from .compact import compact_audio
 from .config import CHECKPOINT_FORMAT, Config
 from .data import PreparedClipCache, AnnotatedDataset, BucketSampler, collate, finish_batch, pad_batch
-from .losses import Discriminators, SpectralLoss, discriminator_loss, generator_gan_loss, masked_mean
+from .critic_graphs import CriticGraphs, generator_losses, paired_loss
+from .losses import Discriminators, SpectralLoss, discriminator_loss, masked_mean
 from .model import Attention, TinyVoca, rotate_qk
 from .text import frontend_fingerprint, frontend_identity
 from .thermal import Thermostat
@@ -315,8 +316,27 @@ def gan_ratio_at(recipe, step):
     return recipe["gan_ratio"]
 
 
+def restore_adamw(optimizer, saved):
+    # Optimizer.load_state_dict otherwise reinstates the checkpoint's kernel
+    # flags. Set them before loading so Adam's step tensors land on the right device.
+    for source, target in zip(saved["param_groups"], optimizer.param_groups, strict=True):
+        source["fused"] = target["fused"]
+        source["foreach"] = target["foreach"]
+    optimizer.load_state_dict(saved)
+
+
+def clip_checked(module, limit, async_check):
+    norm = nn.utils.clip_grad_norm_(module.parameters(), limit, error_if_nonfinite=not async_check)
+    if async_check:
+        # Enqueued on the optimizer stream before step(). A failure is fatal
+        # to this CUDA context and can surface at a later synchronization.
+        torch._assert_async(torch.isfinite(norm), "Non-finite training gradient norm")
+    return norm
+
+
 def optimize_step(system, critics, optimizer, critic_optimizer, batch, step, recipe, *,
-                  metric_window=None, graphs=None, shortest=None):
+                  metric_window=None, graphs=None, shortest=None,
+                  paired_critics=False, critic_graphs=None, fused_matching=False, async_check=False):
     weights = recipe["weights"]
     start = (recipe.get("branched_from") or {}).get("step", 0)
     for group in optimizer.param_groups:
@@ -337,28 +357,34 @@ def optimize_step(system, critics, optimizer, critic_optimizer, batch, step, rec
         fake, real, index = crops(wave, batch["wave"], batch["frame_lengths"] * system.model.config.hop,
                                   recipe["crop_samples"], recipe["crops"], shortest=shortest)
         critic_optimizer.zero_grad(set_to_none=True)
-        real_inputs = critics.prepare_inputs(real)
-        fake_inputs = critics.prepare_inputs(fake)
-        # Input transforms are weight-independent. Keep the fake STFT graph for G only.
-        with nn.utils.parametrize.cached():
-            d_loss = discriminator_loss(critics.evaluate(real_inputs),
-                                        critics.evaluate([x.detach() for x in fake_inputs]))
-        d_loss.backward()
-        nn.utils.clip_grad_norm_(critics.parameters(), 10, error_if_nonfinite=True)
+        use_graph = critic_graphs is not None and critic_graphs.accepts(fake)
+        if use_graph:
+            d_loss = critic_graphs.backward_d(real, fake)
+        else:
+            real_inputs = critics.prepare_inputs(real)
+            fake_inputs = critics.prepare_inputs(fake)
+            # Input transforms are weight-independent. Keep the fake STFT graph for G only.
+            with nn.utils.parametrize.cached():
+                if paired_critics:
+                    d_loss = paired_loss(critics, [torch.cat((r, f.detach())) for r, f in zip(real_inputs, fake_inputs)])
+                else:
+                    d_loss = discriminator_loss(critics.evaluate(real_inputs),
+                                                critics.evaluate([x.detach() for x in fake_inputs]))
+            d_loss.backward()
+        clip_checked(critics, 10, async_check)
         critic_optimizer.step()
         critics.requires_grad_(False)
         try:
-            with nn.utils.parametrize.cached():
-                with torch.no_grad():
-                    real_features = critics.evaluate(real_inputs, features_only=True)
-                adversarial, matching = generator_gan_loss(real_features, critics.evaluate(fake_inputs))
+            if use_graph:
+                adversarial, matching, crop_gradient = critic_graphs.backward_g(real, fake)
+                gan_gradient = torch.autograd.grad(fake, wave, crop_gradient)[0]
+            else:
+                adversarial, matching = generator_losses(critics, real_inputs, fake_inputs, fused=fused_matching)
             gan = adversarial + recipe["feature_matching"] * matching
-            # Fixed weights cannot balance these terms: measured at the waveform, the
-            # adversarial gradient was under 1% of the spectral one, i.e. switched off.
-            # Scale the GAN term so that, inside the windows the critics saw, its
-            # gradient is ``gan_ratio`` times the reconstruction gradient.
+            # The crop gather backward sums contributions from overlapping windows.
             reconstruction_gradient = torch.autograd.grad(auxiliary["reconstruction"], wave)[0]
-            gan_gradient = torch.autograd.grad(gan, wave)[0]
+            if not use_graph:
+                gan_gradient = torch.autograd.grad(gan, wave)[0]
             ramp = min(1.0, (step - recipe["gan_start"] + 1) / max(recipe["gan_ramp"], 1))
             scale = (ratio * ramp * reconstruction_gradient.gather(1, index).norm() / gan_gradient.gather(1, index).norm().clamp_min(1e-12))
             scale = scale.clamp(max=recipe["gan_scale_max"]).detach()
@@ -374,7 +400,7 @@ def optimize_step(system, critics, optimizer, critic_optimizer, batch, step, rec
     elif replay is None:
         with torch.cuda.nvtx.range("training/backward") if fft_trace.active else nullcontext():
             loss.backward()
-    grad = nn.utils.clip_grad_norm_(system.parameters(), recipe["grad_clip"], error_if_nonfinite=True)
+    grad = clip_checked(system, recipe["grad_clip"], async_check)
     optimizer.step()
     metrics.update(loss=loss.detach(), grad_norm=grad, frames=batch["frame_lengths"].sum())
     packed = torch.stack([value.detach() for value in metrics.values()])
@@ -571,6 +597,12 @@ def main():
     parser.add_argument("--amp-bf16", action="store_true", help="Use CUDA BF16 autocast for generator training layers")
     parser.add_argument("--cuda-prosody", action="store_true",
                         help="Prepare compact pitch, voicing and energy targets in batches on CUDA using Triton")
+    parser.add_argument("--paired-critics", action="store_true", help="Batch real and fake crops for the discriminator update")
+    parser.add_argument("--critic-graph-crops", type=int, default=0,
+                        help="CUDA graph chunk size in crop pairs (0 disables replay, implies paired critics when enabled)")
+    parser.add_argument("--fused-feature-matching", action="store_true", help="Use Triton for FP32 feature L1 and its gradient")
+    parser.add_argument("--fused-adamw", action="store_true", help="Use CUDA fused AdamW for both optimizers")
+    parser.add_argument("--async-grad-check", action="store_true", help="Check finite gradients on device (fatal CUDA assertion on failure)")
     parser.add_argument("--critic-bf16", action="store_true", help="Run CUDA discriminator convolutions in bfloat16")
     parser.add_argument("--packed-train", type=Path, help="Indexed training snapshot built by tiny_voca.pack")
     parser.add_argument("--graph-buckets", help="CUDA graph shapes, e.g. 64x640x160 or auto with --packed-train")
@@ -618,6 +650,14 @@ def main():
         args.gan_ratio = 0.0
     if args.gan_change_step is not None and (args.gan_change_step < args.gan_start or args.gan_late_ratio < 0):
         parser.error("late GAN phase must start at or after --gan-start and its ratio must be non-negative")
+    if not 0 <= args.critic_graph_crops <= args.crops * args.max_batch:
+        parser.error("--critic-graph-crops must be between 0 and crops * max-batch")
+    if args.critic_graph_crops:
+        args.paired_critics = True
+    if args.no_gan and (args.paired_critics or args.fused_feature_matching):
+        parser.error("critic optimizations require GAN training")
+    if (args.critic_graph_crops or args.fused_adamw or args.fused_feature_matching or args.async_grad_check) and torch.device(args.device).type != "cuda":
+        parser.error("critic graphs, fused kernels and async gradient checks require CUDA")
     if args.packed_train and not (args.cuda_prosody and args.fused_opus_resample):
         parser.error("--packed-train needs --cuda-prosody and --fused-opus-resample")
     if args.graph_buckets == "auto" and not args.packed_train:
@@ -721,11 +761,11 @@ def train_run(args, world, rank, resources):
     count = sum(p.numel() for p in system.model.parameters())
     if count > 5_000_000:
         raise ValueError(f"inference parameter budget exceeded: {count:,}")
-    optimizer = torch.optim.AdamW(system.parameters(), lr=args.learning_rate, betas=(0.8, 0.99), weight_decay=0.01)
+    optimizer = torch.optim.AdamW(system.parameters(), fused=args.fused_adamw or None, lr=args.learning_rate, betas=(0.8, 0.99), weight_decay=0.01)
     critic_optimizer = None
     saved_critics = saved_critic_optimizer = None
     if critics is not None:
-        critic_optimizer = torch.optim.AdamW(critics.parameters(), lr=args.learning_rate, betas=(0.8, 0.99), weight_decay=0.0)
+        critic_optimizer = torch.optim.AdamW(critics.parameters(), fused=args.fused_adamw or None, lr=args.learning_rate, betas=(0.8, 0.99), weight_decay=0.0)
     sampler = BucketSampler([train.lengths[i] for i in pool], args.batch_frames, args.max_batch, args.seed + rank)
     fingerprints = [train.fingerprint, validation.fingerprint]
     recipe = {key: getattr(args, key) for key in ("batch_frames", "max_batch", "learning_rate", "warmup", "lr_half_life", "grad_clip",
@@ -784,7 +824,7 @@ def train_run(args, world, rank, resources):
             local = torch.load(io.BytesIO(state["workers"][rank - 1]), map_location="cpu", weights_only=True)
             state.update(local)
             del local
-        optimizer.load_state_dict(state["optimizer"])
+        restore_adamw(optimizer, state["optimizer"])
         if critics is None:
             # Preserve any existing state on the host without constructing a GAN.
             saved_critics, saved_critic_optimizer = state["critics"], state["critic_optimizer"]
@@ -795,7 +835,7 @@ def train_run(args, world, rank, resources):
                 print("Starting scheduled GAN with fresh discriminators", flush=True)
         else:
             critics.load_state_dict(state["critics"])
-            critic_optimizer.load_state_dict(state["critic_optimizer"])
+            restore_adamw(critic_optimizer, state["critic_optimizer"])
         sampler.load_state(state["sampler"])
         torch.set_rng_state(state["torch_rng"].cpu())
         if str(args.device).startswith("cuda") and state["cuda_rng"] is not None:
@@ -820,10 +860,10 @@ def train_run(args, world, rank, resources):
         loaded["critics"] = critics is not None and old_start is not None and step > old_start
         if loaded["critics"]:
             critics.load_state_dict(state["critics"])
-            critic_optimizer.load_state_dict(state["critic_optimizer"])
+            restore_adamw(critic_optimizer, state["critic_optimizer"])
         loaded["optimizer"] = not loaded["grown"] and not loaded["new"] and not loaded["dropped"]
         if loaded["optimizer"]:
-            optimizer.load_state_dict(state["optimizer"])
+            restore_adamw(optimizer, state["optimizer"])
         recipe["branched_from"] = {"step": step, "recipe": state["recipe"], "datasets": state["datasets"], "loaded": loaded}
         if args.new_data:
             recipe["branched_from"].update(frontend=state["frontend"], annotation=state["annotation"])
@@ -860,6 +900,9 @@ def train_run(args, world, rank, resources):
         print(json.dumps({"inference_parameters": count, "training_only_parameters": sum(p.numel() for p in system.mel_head.parameters())
                           + (sum(p.numel() for p in critics.parameters()) if critics is not None else 0),
                           "train_utterances": len(pool), "start_step": step, "gan_start": args.gan_start,
+                          "paired_critics": args.paired_critics, "critic_graph_crops": args.critic_graph_crops,
+                          "fused_feature_matching": args.fused_feature_matching, "fused_adamw": args.fused_adamw,
+                          "async_grad_check": args.async_grad_check,
                           "gan_schedule": args.gan_schedule, "critic_bf16": args.critic_bf16,
                           "sample_every": args.sample_every if args.wandb else None,
                           "cuda_prosody": args.cuda_prosody, "graph_buckets": args.graph_buckets,
@@ -896,6 +939,10 @@ def train_run(args, world, rank, resources):
             atomic_save(state, args.output / f"step-{step:08d}.pt")
     window, window_steps, window_start = defaultdict(float), 0, time.monotonic()
     cpu_start = time.process_time()
+    critic_graphs = None
+    if args.critic_graph_crops:
+        critic_graphs = CriticGraphs(critics, args.critic_graph_crops, args.crop_samples, args.feature_matching,
+                                     fused=args.fused_feature_matching)
     graphs = None
     if args.graph_buckets:
         from .graphs import TrainingGraphs, recommend_bucket
@@ -1044,7 +1091,11 @@ def train_run(args, world, rank, resources):
         compute_start = time.monotonic()
         with trace_range("optimize_step"):
             metrics = optimize_step(system, critics, optimizer, critic_optimizer, batch, step, recipe,
-                                    metric_window=metric_window, graphs=graphs, shortest=shortest)
+                                    metric_window=metric_window, graphs=graphs, shortest=shortest,
+                                    paired_critics=args.paired_critics, critic_graphs=critic_graphs,
+                                    fused_matching=args.fused_feature_matching, async_check=args.async_grad_check)
+        if critic_graphs is not None:
+            metrics["critic_graph_replay_fraction"] = float(critic_graphs.replayed)
         if graphs is not None:
             metrics["graph_replay_fraction"] = float(graphs.replayed)
         if args.profile_steps:

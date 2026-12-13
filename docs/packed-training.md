@@ -76,3 +76,41 @@ For the 400k–500k phase, use the same packed training command with the followi
 The first number of each pair counts completed updates. A GAN-free checkpoint at or before 400,000 is eligible. The first discriminator update is 400,001. Resuming again requires the same schedule. Existing discriminator weights and Adam state are restored when present. A checkpoint with no discriminator state gets newly initialized critics.
 
 Each ratio takes effect immediately. The schedule replaces the start, ratio, ramp and late-change flags. The trainer logs the requested waveform gradient ratio as `gan_ratio` and the adaptive loss multiplier as `gan_scale`. The latter depends on the gradient norms and the scale cap. Every active phase trains all critics, even at 0.1.
+
+## Reduce CPU work during GAN training
+
+These flags can be added to a GAN training command, including an existing
+`--resume` command. The optimizer moments, global step and GAN schedule
+remain in the checkpoint. To return to the original execution path, omit
+these flags on the next resume.
+
+```bash
+  --critic-graph-crops 16 --fused-feature-matching \
+  --fused-adamw --async-grad-check
+```
+
+- `--paired-critics` alone batches real and detached generated audio in the
+  discriminator update. It works because the critics have no batch statistics.
+- `--critic-graph-crops 16` enables paired scoring and two CUDA graphs. Each
+  graph handles 16 pairs of crops at a time. With two crops per utterance and
+  64 utterances, each graph runs eight times. A mask excludes any padding from
+  both the losses and gradients. One discriminator optimizer step separates the
+  two phases, so feature matching always sees updated weights. The generator's
+  frame budget and the number of updates per batch stay unchanged.
+- `--fused-feature-matching` uses Triton to compute weighted mean absolute
+  differences and their gradients with FP32 arithmetic, including for BF16 inputs.
+- `--fused-adamw` selects fused CUDA AdamW for both networks even when loading
+  a checkpoint written with another AdamW implementation.
+- `--async-grad-check` checks both gradient norms on the GPU before applying
+  each update. A nonfinite norm triggers a fatal CUDA assertion that can surface
+  at the next synchronization. Restart from a valid checkpoint after such an
+  error. Omit this flag to get synchronous errors during debugging.
+
+The first chunk warms each graph and the next captures it. Short audio that
+reduces the crop width below `--crop-samples` uses eager paired scoring.
+`critic_graph_replay_fraction` measures the fraction of training steps with
+graph replay. Compare `cpu_seconds_per_1000_audio` and
+`audio_seconds_per_second` after warm-up over equal windows of training.
+Graph pools reserve GPU memory. Try 8 pairs if 16 is too large, or drop
+`--critic-graph-crops` and use `--paired-critics` alone. Leave
+`--graph-buckets` off during GAN training.
