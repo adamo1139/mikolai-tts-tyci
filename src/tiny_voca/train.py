@@ -16,6 +16,7 @@ import json
 import math
 import os
 from pathlib import Path
+import sys
 import time
 import torch
 import torch.distributed as dist
@@ -325,7 +326,23 @@ def restore_adamw(optimizer, saved):
     optimizer.load_state_dict(saved)
 
 
-def clip_checked(module, limit, async_check):
+def clip_checked(module, limit, async_check, *, skip_nonfinite=False, loss=None, stage=None, step=None):
+    if skip_nonfinite:
+        # Inspect the original gradients before any in-place scaling. Only one
+        # host check, as in the synchronous error_if_nonfinite=True path.
+        params = [p for p in module.parameters() if p.grad is not None]
+        norm = nn.utils.get_total_norm([p.grad for p in params])
+        if not (torch.isfinite(norm) & torch.isfinite(loss.detach())).item():
+            bad = [name for name, p in module.named_parameters()
+                   if p.grad is not None and not torch.isfinite(p.grad).all().item()]
+            print(json.dumps(dict(event="skipped_nonfinite", rank=int(os.environ.get("RANK", 0)),
+                                  step=step + 1, stage=stage, loss=str(loss.detach().item()),
+                                  grad_norm=str(norm.item()), bad_grad_count=len(bad),
+                                  bad_grad_names=bad[:8])), file=sys.stderr, flush=True)
+            module.zero_grad(set_to_none=True)
+            return None
+        nn.utils.clip_grads_with_norm_(params, limit, norm)
+        return norm
     norm = nn.utils.clip_grad_norm_(module.parameters(), limit, error_if_nonfinite=not async_check)
     if async_check:
         # Enqueued on the optimizer stream before step(). A failure is fatal
@@ -336,7 +353,8 @@ def clip_checked(module, limit, async_check):
 
 def optimize_step(system, critics, optimizer, critic_optimizer, batch, step, recipe, *,
                   metric_window=None, graphs=None, shortest=None,
-                  paired_critics=False, critic_graphs=None, fused_matching=False, async_check=False):
+                  paired_critics=False, critic_graphs=None, fused_matching=False, async_check=False,
+                  skip_nonfinite=False):
     weights = recipe["weights"]
     start = (recipe.get("branched_from") or {}).get("step", 0)
     for group in optimizer.param_groups:
@@ -371,7 +389,11 @@ def optimize_step(system, critics, optimizer, critic_optimizer, batch, step, rec
                     d_loss = discriminator_loss(critics.evaluate(real_inputs),
                                                 critics.evaluate([x.detach() for x in fake_inputs]))
             d_loss.backward()
-        clip_checked(critics, 10, async_check)
+        if clip_checked(critics, 10, async_check, skip_nonfinite=skip_nonfinite,
+                        loss=d_loss, stage="discriminator", step=step) is None:
+            # Keep the reduction schema identical even for a one-step window.
+            metrics.update(dict.fromkeys(("discriminator", "adversarial", "feature_matching", "gan_scale", "gan_ratio")))
+            return step_metrics(metrics, batch, metric_window, loss, None, skip_nonfinite)
         critic_optimizer.step()
         critics.requires_grad_(False)
         try:
@@ -400,9 +422,21 @@ def optimize_step(system, critics, optimizer, critic_optimizer, batch, step, rec
     elif replay is None:
         with torch.cuda.nvtx.range("training/backward") if fft_trace.active else nullcontext():
             loss.backward()
-    grad = clip_checked(system, recipe["grad_clip"], async_check)
-    optimizer.step()
-    metrics.update(loss=loss.detach(), grad_norm=grad, frames=batch["frame_lengths"].sum())
+    grad = clip_checked(system, recipe["grad_clip"], async_check, skip_nonfinite=skip_nonfinite,
+                        loss=loss, stage="generator", step=step)
+    if grad is not None:
+        optimizer.step()
+    return step_metrics(metrics, batch, metric_window, loss, grad, skip_nonfinite)
+
+
+def step_metrics(metrics, batch, metric_window, loss, grad, skip_nonfinite):
+    metrics.update(loss=loss.detach(), grad_norm=grad)
+    if grad is None:
+        metrics = dict.fromkeys(metrics, loss.new_zeros(()))
+    metrics["frames"] = batch["frame_lengths"].sum()
+    host = {"utterances": len(batch["frame_lengths"])}
+    if skip_nonfinite:
+        host["skipped_nonfinite"] = int(grad is None)
     packed = torch.stack([value.detach() for value in metrics.values()])
     if metric_window is not None:
         # Keep the original metric order and sum in double precision like Python.
@@ -411,11 +445,11 @@ def optimize_step(system, critics, optimizer, critic_optimizer, batch, step, rec
             metric_window[keys].add_(packed)
         else:
             metric_window[keys] = packed.double()
-        return {"utterances": len(batch["frame_lengths"])}
+        return host
     values = packed.tolist()
     result = dict(zip(metrics, values))
     result["frames"] = int(result["frames"])
-    result["utterances"] = len(batch["frame_lengths"])
+    result.update(host)
     return result
 
 
@@ -603,6 +637,8 @@ def main():
     parser.add_argument("--fused-feature-matching", action="store_true", help="Use Triton for FP32 feature L1 and its gradient")
     parser.add_argument("--fused-adamw", action="store_true", help="Use CUDA fused AdamW for both optimizers")
     parser.add_argument("--async-grad-check", action="store_true", help="Check finite gradients on device (fatal CUDA assertion on failure)")
+    parser.add_argument("--skip-nonfinite", action="store_true",
+                        help="Skip isolated local updates with nonfinite loss or gradient norm. Abort on three consecutive skips.")
     parser.add_argument("--critic-bf16", action="store_true", help="Run CUDA discriminator convolutions in bfloat16")
     parser.add_argument("--packed-train", type=Path, help="Indexed training snapshot built by tiny_voca.pack")
     parser.add_argument("--graph-buckets", help="CUDA graph shapes, e.g. 64x640x160 or auto with --packed-train")
@@ -658,6 +694,10 @@ def main():
         parser.error("critic optimizations require GAN training")
     if (args.critic_graph_crops or args.fused_adamw or args.fused_feature_matching or args.async_grad_check) and torch.device(args.device).type != "cuda":
         parser.error("critic graphs, fused kernels and async gradient checks require CUDA")
+    if args.skip_nonfinite and args.async_grad_check:
+        parser.error("--skip-nonfinite requires synchronous gradient checks, remove --async-grad-check")
+    if args.skip_nonfinite and not hasattr(nn.utils, "clip_grads_with_norm_"):
+        parser.error("--skip-nonfinite requires torch.nn.utils.clip_grads_with_norm_")
     if args.packed_train and not (args.cuda_prosody and args.fused_opus_resample):
         parser.error("--packed-train needs --cuda-prosody and --fused-opus-resample")
     if args.graph_buckets == "auto" and not args.packed_train:
@@ -902,7 +942,7 @@ def train_run(args, world, rank, resources):
                           "train_utterances": len(pool), "start_step": step, "gan_start": args.gan_start,
                           "paired_critics": args.paired_critics, "critic_graph_crops": args.critic_graph_crops,
                           "fused_feature_matching": args.fused_feature_matching, "fused_adamw": args.fused_adamw,
-                          "async_grad_check": args.async_grad_check,
+                          "async_grad_check": args.async_grad_check, "skip_nonfinite": args.skip_nonfinite,
                           "gan_schedule": args.gan_schedule, "critic_bf16": args.critic_bf16,
                           "sample_every": args.sample_every if args.wandb else None,
                           "cuda_prosody": args.cuda_prosody, "graph_buckets": args.graph_buckets,
@@ -938,6 +978,8 @@ def train_run(args, world, rank, resources):
         if rank == 0:
             atomic_save(state, args.output / f"step-{step:08d}.pt")
     window, window_steps, window_start = defaultdict(float), 0, time.monotonic()
+    consecutive_skips = 0
+    abort_nonfinite = False
     cpu_start = time.process_time()
     critic_graphs = None
     if args.critic_graph_crops:
@@ -1093,7 +1135,10 @@ def train_run(args, world, rank, resources):
             metrics = optimize_step(system, critics, optimizer, critic_optimizer, batch, step, recipe,
                                     metric_window=metric_window, graphs=graphs, shortest=shortest,
                                     paired_critics=args.paired_critics, critic_graphs=critic_graphs,
-                                    fused_matching=args.fused_feature_matching, async_check=args.async_grad_check)
+                                    fused_matching=args.fused_feature_matching, async_check=args.async_grad_check,
+                                    skip_nonfinite=args.skip_nonfinite)
+        consecutive_skips = consecutive_skips + 1 if metrics.get("skipped_nonfinite") else 0
+        abort_nonfinite |= consecutive_skips >= 3
         if critic_graphs is not None:
             metrics["critic_graph_replay_fraction"] = float(critic_graphs.replayed)
         if graphs is not None:
@@ -1132,9 +1177,15 @@ def train_run(args, world, rank, resources):
         should_stop = stop_requested if world == 1 else False
         sync_start = time.monotonic() if args.profile_steps and sync_due else None
         if world > 1 and sync_due:
-            stop = torch.tensor(int(stop_requested), device=args.device)
+            # Propagate fatal errors on the existing stop collective before
+            # averaging or overwriting the last known good checkpoint.
+            stop = torch.tensor(2 if abort_nonfinite else int(stop_requested), device=args.device)
             dist.all_reduce(stop, op=dist.ReduceOp.MAX)
-            should_stop = bool(stop.item())
+            code = stop.item()
+            should_stop = bool(code)
+            abort_nonfinite = code == 2
+        if abort_nonfinite and (world == 1 or sync_due):
+            raise FloatingPointError("Three consecutive nonfinite updates on a rank. See skipped_nonfinite in stderr.")
         save = scheduled_save or should_stop
         if world > 1 and (step % args.avg_every == 0 or save):
             average_parameters(system, world)
@@ -1177,8 +1228,18 @@ def train_run(args, world, rank, resources):
                                 torch.tensor([window[key] for key in host_names], dtype=torch.float64, device=args.device)))
             if world > 1:
                 dist.all_reduce(totals)
-            record = {key: value if key in ("frames", "utterances", "cpu_seconds") else value / (world * window_steps)
-                      for key, value in zip(names + host_names, totals.tolist())}
+            record = dict(zip(names + host_names, totals.tolist()))
+            attempts = world * window_steps
+            valid = attempts - record.get("skipped_nonfinite", 0)
+            for key in names:
+                if key != "frames":
+                    if valid:
+                        record[key] /= valid
+                    else:
+                        del record[key]
+            for key in host_names:
+                if key not in ("utterances", "cpu_seconds", "skipped_nonfinite"):
+                    record[key] /= attempts
             if "prefill_seconds" in record:
                 record["prefill_seconds"] *= window_steps
             audio_seconds = record["frames"] * c.hop / c.sample_rate
