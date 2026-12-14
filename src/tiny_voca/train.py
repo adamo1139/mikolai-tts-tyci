@@ -7,6 +7,7 @@ downloads and no infrastructure management happen here.
 """
 
 import argparse
+import faulthandler
 from collections import defaultdict, deque
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, closing, nullcontext
@@ -18,6 +19,7 @@ import os
 from pathlib import Path
 import sys
 import time
+import traceback
 import torch
 import torch.distributed as dist
 from torch import nn
@@ -566,6 +568,30 @@ def average_parameters(module, world):
         offset += p.numel()
 
 
+class StallDiagnostics:
+    """Keep the native traceback timer active through loader shutdown."""
+
+    def __init__(self, resources, output, rank, timeout):
+        output.mkdir(parents=True, exist_ok=True)
+        self.log = resources.enter_context((output / f"stall-rank-{rank}.log").open("a", buffering=1))
+        self.timeout = timeout
+        self.refresh_at = 0.0
+        print(f"Start {time.strftime('%Y-%m-%d %H:%M:%S')} rank={rank} pid={os.getpid()} timeout={timeout}s",
+              file=self.log)
+        # ExitStack runs callbacks in reverse. Cancel before closing the file,
+        # after any workers registered below have been joined.
+        resources.callback(faulthandler.cancel_dump_traceback_later)
+
+    def progress(self, step=None):
+        now = time.monotonic()
+        marker = "preparing_loader" if step is None else f"next_step={step + 1}"
+        print(f"{time.strftime('%H:%M:%S')} {marker}", file=self.log)
+        # Avoid creating a new timer thread on every optimizer step.
+        if now >= self.refresh_at:
+            faulthandler.dump_traceback_later(self.timeout, repeat=True, file=self.log)
+            self.refresh_at = now + min(15, self.timeout / 5)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--train", type=Path, required=True, help="Annotation manifest (train.jsonl)")
@@ -618,6 +644,8 @@ def main():
     parser.add_argument("--new-data", action="store_true", help="With --init-from: the checkpoint comes from a different annotation "
                         "run or front end (same symbol inventory)")
     parser.add_argument("--stop-file", type=Path, help="Save and exit after a step when this file appears")
+    parser.add_argument("--stall-dump-seconds", type=int, default=0,
+                        help="Periodically dump Python thread stacks to stall-rank-N.log if training stalls (0 disables)")
     parser.add_argument("--max-temp", type=int, default=0, help="Pause between steps while the GPU is at or above this °C (0: off)")
     parser.add_argument("--recorded-voicing", action="store_true", help="Use the pitch tracker's voicing as it is, "
                         "without marking vowel frames voiced")
@@ -728,6 +756,8 @@ def main():
         parser.error("use a non-negative --clip-cache-mib with --no-cache")
     if args.loader_workers < 0:
         parser.error("--loader-workers must be non-negative")
+    if args.stall_dump_seconds < 0:
+        parser.error("--stall-dump-seconds must be nonnegative")
     if args.resume and args.init_from:
         parser.error("--init-from starts a new run; --resume continues one")
 
@@ -744,7 +774,14 @@ def main():
         dist.init_process_group("nccl" if cuda else "gloo")
     try:
         with ExitStack() as resources:
-            train_run(args, world, rank, resources)
+            try:
+                train_run(args, world, rank, resources)
+            except Exception:
+                if args.stall_dump_seconds:
+                    print(f"[rank {rank}] exception before resource cleanup", file=sys.stderr, flush=True)
+                    traceback.print_exc()
+                    sys.stderr.flush()
+                raise
     finally:
         if world > 1:
             dist.destroy_process_group()
@@ -995,6 +1032,10 @@ def train_run(args, world, rank, resources):
                 print(f"CUDA graph bucket {spec}, estimated coverage {fraction:.1%}", flush=True)
         graphs = TrainingGraphs(spec, c, args.max_batch)
     metric_window = {}
+    diagnostics = None
+    if args.stall_dump_seconds:
+        diagnostics = StallDiagnostics(resources, args.output, rank, args.stall_dump_seconds)
+        diagnostics.progress()
     thermostat = Thermostat(args.max_temp, log=lambda message: print(json.dumps({"thermal": message}, ensure_ascii=False), flush=True))
     loader = resources.enter_context(ThreadPoolExecutor(args.loader_workers)) if args.loader_workers else None
 
@@ -1087,6 +1128,8 @@ def train_run(args, world, rank, resources):
     profiler = None
     stop_requested = False
     while step < args.steps:
+        if diagnostics:
+            diagnostics.progress(step)
         paused = thermostat()                       # cooling time counts neither as training time nor in the speed figures
         start += paused
         window_start += paused
