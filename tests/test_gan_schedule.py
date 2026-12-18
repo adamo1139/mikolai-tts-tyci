@@ -85,6 +85,14 @@ class ScheduleTests(unittest.TestCase):
             for key in ("system", "optimizer", "critics", "critic_optimizer", "sampler", "torch_rng"):
                 torch.testing.assert_close(result[key], continued[key], rtol=0, atol=0)
 
+            # Changing how chunks execute must keep the original training recipe.
+            eager = run("boundary", 9, *schedule, "--critic-eager-crops", "1", resume=True)
+            self.assertEqual(eager["recipe"], continued["recipe"])
+            self.assertEqual(eager["step"], 9)
+            row = json.loads((root / "boundary/metrics.jsonl").read_text().splitlines()[-1])
+            self.assertEqual(row["critic_graph_replay_fraction"], 0)
+            self.assertEqual(row["gan_ratio"], 5)
+
             # A previously cancelled phase may have preserved critic weights.
             original = run("saved", 1, "--gan-start", "10")
             run("saved", 2, "--no-gan", resume=True)

@@ -1,4 +1,4 @@
-"""Fixed-size GAN crop graphs, independent of generator batch and text lengths."""
+"""Fixed-size GAN crop chunks with optional CUDA graph replay."""
 import torch
 from torch import nn
 
@@ -41,6 +41,8 @@ class _Phase:
             fft_blocks.block_rows.reset(token)
 
     def run(self):
+        if self.stream is None:
+            return self._fixed_shape()
         if self.graph is None:
             current = torch.cuda.current_stream()
             self.stream.wait_stream(current)
@@ -65,7 +67,7 @@ class CriticGraphs:
     spectral inputs, avoiding any saved activation shared across replays.
     """
 
-    def __init__(self, critics, rows, width, matching, *, fused=False):
+    def __init__(self, critics, rows, width, matching, *, fused=False, capture=True):
         self.critics = critics
         self.matching = matching
         self.fused = fused
@@ -76,7 +78,9 @@ class CriticGraphs:
         # foreach kernels add into these same buffers for every chunk.
         self.params = tuple(critics.parameters())
         self.grads = tuple(torch.empty_like(p) for p in self.params)
-        stream = torch.cuda.Stream(device=device)
+        # Eager execution preserves staging, tail masks, FFT shapes and the
+        # optimizer boundary, without creating a capture stream or graph.
+        stream = torch.cuda.Stream(device=device) if capture else None
         self.d = _Phase(stream, self._discriminator)
         self.g = _Phase(stream, self._generator)
         self.replayed = False

@@ -377,8 +377,8 @@ def optimize_step(system, critics, optimizer, critic_optimizer, batch, step, rec
         fake, real, index = crops(wave, batch["wave"], batch["frame_lengths"] * system.model.config.hop,
                                   recipe["crop_samples"], recipe["crops"], shortest=shortest)
         critic_optimizer.zero_grad(set_to_none=True)
-        use_graph = critic_graphs is not None and critic_graphs.accepts(fake)
-        if use_graph:
+        chunked = critic_graphs is not None and critic_graphs.accepts(fake)
+        if chunked:
             d_loss = critic_graphs.backward_d(real, fake)
         else:
             real_inputs = critics.prepare_inputs(real)
@@ -399,7 +399,7 @@ def optimize_step(system, critics, optimizer, critic_optimizer, batch, step, rec
         critic_optimizer.step()
         critics.requires_grad_(False)
         try:
-            if use_graph:
+            if chunked:
                 adversarial, matching, crop_gradient = critic_graphs.backward_g(real, fake)
                 gan_gradient = torch.autograd.grad(fake, wave, crop_gradient)[0]
             else:
@@ -407,7 +407,7 @@ def optimize_step(system, critics, optimizer, critic_optimizer, batch, step, rec
             gan = adversarial + recipe["feature_matching"] * matching
             # The crop gather backward sums contributions from overlapping windows.
             reconstruction_gradient = torch.autograd.grad(auxiliary["reconstruction"], wave)[0]
-            if not use_graph:
+            if not chunked:
                 gan_gradient = torch.autograd.grad(gan, wave)[0]
             ramp = min(1.0, (step - recipe["gan_start"] + 1) / max(recipe["gan_ramp"], 1))
             scale = (ratio * ramp * reconstruction_gradient.gather(1, index).norm() / gan_gradient.gather(1, index).norm().clamp_min(1e-12))
@@ -660,8 +660,11 @@ def main():
     parser.add_argument("--cuda-prosody", action="store_true",
                         help="Prepare compact pitch, voicing and energy targets in batches on CUDA using Triton")
     parser.add_argument("--paired-critics", action="store_true", help="Batch real and fake crops for the discriminator update")
-    parser.add_argument("--critic-graph-crops", type=int, default=0,
+    chunks = parser.add_mutually_exclusive_group()
+    chunks.add_argument("--critic-graph-crops", type=int, default=0,
                         help="CUDA graph chunk size in crop pairs (0 disables replay, implies paired critics when enabled)")
+    chunks.add_argument("--critic-eager-crops", type=int, default=0,
+                        help="Process crop pairs in fixed-size chunks without CUDA graphs (implies paired critics)")
     parser.add_argument("--fused-feature-matching", action="store_true", help="Use Triton for FP32 feature L1 and its gradient")
     parser.add_argument("--fused-adamw", action="store_true", help="Use CUDA fused AdamW for both optimizers")
     parser.add_argument("--async-grad-check", action="store_true", help="Check finite gradients on device (fatal CUDA assertion on failure)")
@@ -716,7 +719,9 @@ def main():
         parser.error("late GAN phase must start at or after --gan-start and its ratio must be non-negative")
     if not 0 <= args.critic_graph_crops <= args.crops * args.max_batch:
         parser.error("--critic-graph-crops must be between 0 and crops * max-batch")
-    if args.critic_graph_crops:
+    if not 0 <= args.critic_eager_crops <= args.crops * args.max_batch:
+        parser.error("--critic-eager-crops must be between 0 and crops * max-batch")
+    if args.critic_graph_crops or args.critic_eager_crops:
         args.paired_critics = True
     if args.no_gan and (args.paired_critics or args.fused_feature_matching):
         parser.error("critic optimizations require GAN training")
@@ -978,6 +983,7 @@ def train_run(args, world, rank, resources):
                           + (sum(p.numel() for p in critics.parameters()) if critics is not None else 0),
                           "train_utterances": len(pool), "start_step": step, "gan_start": args.gan_start,
                           "paired_critics": args.paired_critics, "critic_graph_crops": args.critic_graph_crops,
+                          "critic_eager_crops": args.critic_eager_crops,
                           "fused_feature_matching": args.fused_feature_matching, "fused_adamw": args.fused_adamw,
                           "async_grad_check": args.async_grad_check, "skip_nonfinite": args.skip_nonfinite,
                           "gan_schedule": args.gan_schedule, "critic_bf16": args.critic_bf16,
@@ -1019,9 +1025,10 @@ def train_run(args, world, rank, resources):
     abort_nonfinite = False
     cpu_start = time.process_time()
     critic_graphs = None
-    if args.critic_graph_crops:
-        critic_graphs = CriticGraphs(critics, args.critic_graph_crops, args.crop_samples, args.feature_matching,
-                                     fused=args.fused_feature_matching)
+    chunk_size = args.critic_graph_crops or args.critic_eager_crops
+    if chunk_size:
+        critic_graphs = CriticGraphs(critics, chunk_size, args.crop_samples, args.feature_matching,
+                                     fused=args.fused_feature_matching, capture=bool(args.critic_graph_crops))
     graphs = None
     if args.graph_buckets:
         from .graphs import TrainingGraphs, recommend_bucket

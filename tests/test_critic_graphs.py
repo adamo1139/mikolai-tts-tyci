@@ -59,20 +59,24 @@ def test_fused_l1(dtype):
                                torch.autograd.grad(expected * 7., x)[0])
 
 
-@cuda
-@pytest.mark.parametrize("bf16", [False, True])
-def test_critic_graphs(bf16):
+@pytest.mark.parametrize("device,bf16,capture", [
+    ("cpu", False, False),
+    pytest.param("cuda", False, True, marks=cuda),
+    pytest.param("cuda", True, True, marks=cuda),
+    pytest.param("cuda", True, False, marks=cuda),
+])
+def test_critic_graphs(device, bf16, capture):
     torch.manual_seed(11)
-    d = Discriminators(periods=(2,), resolutions=((128, 32),), bf16=bf16).cuda()
-    graphs = CriticGraphs(d, 3, 1024, 30., fused=True)
+    d = Discriminators(periods=(2,), resolutions=((128, 32),), bf16=bf16).to(device)
+    graphs = CriticGraphs(d, 3, 1024, 30., fused=device == "cuda", capture=capture)
     params = tuple(d.parameters())
-    opt = torch.optim.AdamW(params, fused=True, lr=0.001)
+    opt = torch.optim.AdamW(params, fused=device == "cuda", lr=0.001)
     token = fft_blocks.block_rows.set(128)
     tol = dict(atol=1e-5, rtol=1e-3) if not bf16 else dict(atol=0.003, rtol=0.04)
     try:
         # First warm, then capture, then reuse after a short eager update.
         for n, width in [(3, 1024), (5, 1024), (2, 512), (1, 1024), (6, 1024)]:
-            real, fake = torch.randn(2, n, width, device="cuda")
+            real, fake = torch.randn(2, n, width, device=device)
             fake.requires_grad_()
             opt.zero_grad(set_to_none=True)
             expected = discriminator_loss(d(real), d(fake.detach()))
@@ -93,7 +97,7 @@ def test_critic_graphs(bf16):
             ref = torch.nn.utils.parameters_to_vector(grads)
             delta = torch.nn.utils.parameters_to_vector([p.grad for p in params]) - ref
             assert delta.norm() / ref.norm() < (0.015 if bf16 else 0.001)
-            clip_checked(d, 10, True)
+            clip_checked(d, 10, device == "cuda")
             opt.step()
             d.requires_grad_(False)
             a, m = generator_losses(d, d.prepare_inputs(real), d.prepare_inputs(fake))
@@ -106,7 +110,9 @@ def test_critic_graphs(bf16):
             # in L1. Compare the entire waveform gradient, including tail rows.
             relative = (gr - g).norm() / g.norm()
             assert relative < (0.03 if bf16 else 0.003)
-            assert graphs.replayed == (n != 3)
+            assert graphs.replayed == (capture and n != 3)
+            if not capture:
+                assert graphs.d.graph is graphs.g.graph is None
     finally:
         fft_blocks.block_rows.reset(token)
 
