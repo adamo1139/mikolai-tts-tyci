@@ -3,12 +3,11 @@ requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "slyszeglosy"
+name = "mikolai-tts-tyci"
 version = "0.1.0"
-description = "A small two-voice Polish text-to-speech model, based on tiny-voca"
+description = "MikołAI Tyci Tyci — Polish text-to-speech with the Poziomka voice"
 readme = "README.md"
-# Based on tiny-voca by Muhammed Nazeem (Apache-2.0); see UPSTREAM for the commit.
-authors = [{ name = "Muhammed Nazeem" }, { name = "slyszeglosy contributors" }]
+authors = [{ name = "adamo1139" }]
 license = { text = "Apache-2.0" }
 requires-python = ">=3.10"
 dependencies = ["torch>=2.4,<3", "numpy>=1.24,<3", "soundfile>=0.12,<1"]

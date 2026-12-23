@@ -1,8 +1,4 @@
-"""tiny-voca: a small two-voice TTS trained from scratch.
-
-The speech model loads no pretrained weights. A pretrained phoneme recogniser
-is used only by the annotation step, and an ASR model only by evaluation.
-"""
+"""MikołAI Tyci Tyci — Polish speech synthesis."""
 
 from .config import Config
 

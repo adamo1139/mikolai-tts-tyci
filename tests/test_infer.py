@@ -201,7 +201,7 @@ class LongTextTests(unittest.TestCase):
         alone, _ = speak_text(network, "Good one. Then two more.", "F")
         torch.testing.assert_close(wave, alone, rtol=0, atol=0)                # as if the skipped ones were not there
         for text in ("XD", "!!! ...", "", "こんにちは、世界。", "XD. こんにちは. XD"):
-            with self.assertRaisesRegex(NothingToPronounce, "nothing in the text could be read: słyszę głosy czyta na razie tylko po polsku"):
+            with self.assertRaisesRegex(NothingToPronounce, "nothing in the text could be read: MikołAI Tyci Tyci czyta tylko po polsku"):
                 speak_text(network, text, "F")
         with self.assertRaises(ValueError):                  # as before: one exception type for callers
             speak_text(network, "XD", "F")
@@ -218,6 +218,23 @@ class LongTextTests(unittest.TestCase):
             torch.testing.assert_close(wave[:3], wave[3:])                  # one factor for the whole text
             raw, _ = speak_text(network, "One. Two.", "F", peak=None)
             self.assertAlmostEqual(float(raw.abs().max()), 1.077, places=6)
+
+    def test_cli_uses_checkpoint_speaker_names(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "model.pt"
+            export_model(model(speakers=("poziomka",)), path, 1, "test")
+            out = path.with_suffix(".wav")
+            args = ["tiny-voca-speak", "--checkpoint", str(path), "--text", "Test.", "--output", str(out)]
+            for extra in ([], ["--voice", "poziomka"]):
+                with patch("sys.argv", args + extra), contextlib.redirect_stdout(io.StringIO()):
+                    infer.main()
+                self.assertGreater(out.stat().st_size, 44)
+                out.unlink()
+            err = io.StringIO()
+            with patch("sys.argv", args + ["--voice", "F"]), contextlib.redirect_stderr(err), self.assertRaises(SystemExit):
+                infer.main()
+            self.assertIn("available: poziomka", err.getvalue())
+            self.assertFalse(out.exists())
 
     def test_the_command_reads_long_text_from_a_file(self):
         import soundfile as sf
@@ -251,7 +268,7 @@ class LongTextTests(unittest.TestCase):
                     infer.main()
                 self.assertEqual(stopped.exception.code, 1)
                 self.assertEqual(said.getvalue(),
-                                 "słyszę głosy czyta na razie tylko po polsku. Nothing in the text could be read, so no file was written.\n")
+                                 "MikołAI Tyci Tyci czyta tylko po polsku. Nothing in the text could be read, so no file was written.\n")
                 self.assertFalse((root / "out.wav").exists())
 
 

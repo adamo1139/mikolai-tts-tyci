@@ -9,8 +9,8 @@ from .text import FRONTEND_VARIABLE, FRONTENDS, NothingToPronounce, frontend_fin
 
 # The loudest sample of the audio that ``speak_text`` and the command return.
 PEAK = 0.99
-# Said when no sentence of a text could be read. The browser demo says the same.
-ENGLISH_ONLY = "słyszę głosy czyta na razie tylko po polsku"     # name kept from tiny-voca
+# Shown when no sentence of a text could be read.
+ENGLISH_ONLY = "MikołAI Tyci Tyci czyta tylko po polsku"     # name kept from tiny-voca
 _SPACE = re.compile("[\\s" + chr(0xFEFF) + "]+")    # JavaScript's \s, which the demo uses, takes U+FEFF too
 _UPPER = "A-ZĄĆĘŁŃÓŚŹŻ"
 _SENTENCE_END = re.compile(rf"""(?:(?<=[.!?…])|(?<=[.!?…]["')\]]))\s+(?=["'(\[]?[{_UPPER}0-9])""")
@@ -173,12 +173,12 @@ def speak_text(model, text, voice, speed=1.0, pitch_shift=0.0, seed=0, pitch_ran
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Generate speech from a trained tiny-voca inference checkpoint")
+    parser = argparse.ArgumentParser(description="MikołAI Tyci Tyci — Polish speech synthesis")
     parser.add_argument("--checkpoint", type=Path, required=True)
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument("--text", help="Text of any length; it is read sentence by sentence")
     source.add_argument("--text-file", type=Path, help="Read the text from a file (UTF-8)")
-    parser.add_argument("--voice", choices=("F", "M"), default="F")
+    parser.add_argument("--voice", help="Speaker name (default: first speaker in the checkpoint)")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--speed", type=float, default=1)
     parser.add_argument("--pitch-shift", type=float, default=0, help="Added to log F0 (0.058 is about one semitone)")
@@ -194,9 +194,13 @@ def main():
     elif FRONTEND_VARIABLE not in os.environ:
         match_frontend(args.checkpoint)
     model = load_model(args.checkpoint, args.device, check_frontend=not args.allow_frontend_mismatch)
+    speakers = model.config.speakers
+    voice = speakers[0] if args.voice is None else args.voice
+    if voice not in speakers:
+        parser.error(f"unknown voice {voice!r}, available: {', '.join(speakers)}")
     text = args.text if args.text is not None else args.text_file.read_text(encoding="utf-8")
     try:
-        raw, spoken = speak_text(model, text, args.voice, args.speed, args.pitch_shift, pitch_range=args.pitch_range, peak=None)
+        raw, spoken = speak_text(model, text, voice, args.speed, args.pitch_shift, pitch_range=args.pitch_range, peak=None)
     except NothingToPronounce:
         parser.exit(1, f"{ENGLISH_ONLY}. Nothing in the text could be read, so no file was written.\n")
     wave = limit_peak(raw)

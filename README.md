@@ -1,145 +1,46 @@
-# słyszę głosy
+# MikołAI Tyci Tyci
 
-[Demo](https://slyszeglosy-demo.damaon.workers.dev) · [Wagi](https://huggingface.co/Damaon/slyszeglosy) · [Inspiracja: tiny-voca](https://github.com/n4ze3m/tiny-voca)
+Polski syntezator mowy z jednym głosem męskim **Poziomka**. Wersja 0.3 ma **4 533 067 parametrów** i generuje dźwięk mono w 24 kHz. Synteza działa na CPU. Model zawiera własny generator fali.
 
-Mały polski model syntezy mowy (TTS): dwa głosy, ok. 4,5 mln parametrów,
-działa na CPU i w przeglądarce. To polska wersja
-[tiny-voca](https://github.com/n4ze3m/tiny-voca) (Apache-2.0): ta sama
-architektura i ten sam przepis treningu, z nowym front-endem fonetycznym,
-nowymi danymi i nowymi głosami.
+[Wagi i próbki na Hugging Face](https://huggingface.co/cpral/MikolAI-Tyci-Tyci-4.53M-0.3-Polish-PL-TTS) · [Karta modelu](docs/model-card/README.md) · [Trening z pakietem Opus](docs/packed-training.md)
 
-- **Mały**: 4 533 451 parametrów, plik ONNX 21 MB, z generatorem fali (bez osobnego wokodera).
-- **Dwa głosy**: `F` (kobiecy) i `M` (męski), syntetyczne, 24 kHz.
-- **Polski front-end** `wymowa`: reguły wymowy, akcent, liczby, daty, godziny, kwoty i skróty.
-- **Działa wszędzie**: PyTorch, ONNX Runtime, ONNX Runtime Web (demo w `web/`).
-- **Licencja**: kod Apache-2.0; wagi i dane **CC-BY-NC 4.0** (tylko użytek niekomercyjny).
+## Pierwsze nagranie
 
-## Wyniki
-
-Zrozumiałość mierzona Whisperem large-v3-turbo (CER, błąd znakowy):
-
-| Zdania | Model | Nauczyciel (OmniVoice) |
-|---|---:|---:|
-| Test, 50 nagrań | 0,48% | 0,52% |
-| Walidacja, 50 nagrań | 0,37% | 0,28% |
-| Nowe zdania z liczbami i skrótami, 20 nagrań | 0,0% | |
-
-Trening: 104 tys. kroków, 8,9 h na jednej karcie GPU (24 GB). Synteza na CPU: ok. 150×
-szybciej niż czas rzeczywisty (4 wątki), w przeglądarce ok. 25×. Karta
-modelu: [docs/model-card/README.md](docs/model-card/README.md).
-
-## Użycie
+Użyj Pythona 3.10 lub nowszego. Poniższe polecenia instalują pakiet, pobierają plik `inference.pt` i zapisują pierwszą wypowiedź w `poziomka.wav`.
 
 ```bash
-pip install -e .
-hf download Damaon/slyszeglosy --local-dir weights
-python -m tiny_voca.infer --checkpoint weights/slyszeglosy.pt --voice F \
-  --text "Dzień dobry! Spotkanie zaczyna się o 15:30." --output dzien-dobry.wav
+git clone https://github.com/adamo1139/mikolai-tts-tyci.git
+cd mikolai-tts-tyci
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install -e . huggingface_hub
+hf download cpral/MikolAI-Tyci-Tyci-4.53M-0.3-Polish-PL-TTS inference.pt --local-dir weights
+OMP_NUM_THREADS=1 python -m tiny_voca.infer \
+  --checkpoint weights/inference.pt --voice poziomka \
+  --text "Dzień dobry! Spotkanie zaczyna się o 15:30." \
+  --output poziomka.wav
 ```
 
-| Opcja | Domyślnie | Znaczenie |
-|---|---|---|
-| `--text-file` | | Tekst z pliku zamiast `--text` |
-| `--voice` | `F` | `F` albo `M` |
-| `--speed` | 1.0 | Tempo mowy |
-| `--pitch-shift` | 0 | Wyżej albo niżej |
-| `--pitch-range` | 1.0 | Mniej albo więcej melodii |
+Program domyślnie używa pierwszego głosu zapisanego w pliku z wagami. Dłuższy tekst możesz przekazać przez `--text-file tekst.txt` w kodowaniu UTF-8. Opcja `--speed 1.1` przyspiesza mowę, a `--speed 0.9` ją spowalnia.
 
-Wagi są na Hugging Face, jak w tiny-voca:
-[Damaon/slyszeglosy](https://huggingface.co/Damaon/slyszeglosy) (PyTorch 18 MB,
-ONNX 21 MB, karta modelu i próbki). W repozytorium git ich nie ma
-(`weights/` jest w `.gitignore`).
+## Synteza w Pythonie
 
-Dłuższy tekst jest czytany zdanie po zdaniu. Liczby, daty (`12.03.2026 r.`),
-godziny (`o 15:30`), kwoty (`24,50 zł`), procenty, jednostki, popularne
-skróty (`np.`, `prof.`, `ul.`) i skrótowce (`NFZ`, `PKP`) są rozwijane przez
-`wymowa.normalize`.
-
-Sam front-end, bez modelu:
+Do czytania wielu tekstów wystarczy wczytać model raz. Moduł `wymowa` rozwija liczby, daty i popularne skróty oraz wyznacza głoski i akcent.
 
 ```python
-import wymowa
-wymowa.transcribe("Chrząszcz brzmi w trzcinie.")   # 'xʂˈɔ̃ʐdʐ bʐmˈi ftʂtɕˈiɲɛ .'
+import soundfile as sf
+import torch
+from tiny_voca.infer import load_model, match_frontend, speak_text
+
+torch.set_num_threads(1)
+path = "weights/inference.pt"
+match_frontend(path)
+model = load_model(path, device="cpu")
+wav, _ = speak_text(model, "Dzień dobry! Jak się masz?", "poziomka", seed=42)
+sf.write("poziomka.wav", wav.numpy(), model.config.sample_rate)
 ```
 
-Demo w przeglądarce (ONNX Runtime Web i Pyodide, nic nie wychodzi z
-urządzenia), z pobranego `weights/onnx/model.onnx` albo z własnego eksportu
-(`python -m tiny_voca.export --checkpoint ... --output model.onnx`):
+## Licencje
 
-```bash
-bash web/build_assets.sh weights/onnx/model.onnx
-python -m http.server 8766 --directory web/public
-```
-
-Demo działa pod adresem https://slyszeglosy-demo.damaon.workers.dev (Cloudflare
-Workers, same pliki statyczne). Wdrożenie po zbudowaniu zasobów:
-`cd web && npx wrangler deploy`.
-
-## Jak powstał
-
-```mermaid
-flowchart LR
-    C[Korpus 10 tys. zdań<br>Common Voice PL CC0,<br>własne, szablony] --> T[Nauczyciel OmniVoice<br>2 zaprojektowane głosy]
-    T --> S[Odsiew Whisper<br>CER ≤ 5%]
-    S --> A[Wymuszone dopasowanie<br>wav2vec2 + wymowa]
-    A --> M[Trening od zera<br>4,5 mln parametrów]
-```
-
-1. **Korpus** (`scripts/build_corpus_pl.py`, `corpus/`): ok. 10 tys. zdań z
-   Common Voice PL (CC0), zdań napisanych dla projektu i szablonów z liczbami,
-   datami i kwotami.
-2. **Nagrania** (`scripts/generate_audio_pl.py`): OmniVoice klonuje dwa głosy
-   zaprojektowane z samego opisu, bez nagrania prawdziwej osoby (`voices/`).
-3. **Odsiew** (`scripts/screen_audio_pl.py`): Whisper large-v3-turbo; nagrania
-   z CER > 5% są generowane drugi raz z innym ziarnem, potem odrzucane.
-4. **Adnotacja** (`tiny_voca.prepare`, `tiny_voca.annotate`): długości głosek
-   z wymuszonego dopasowania `facebook/wav2vec2-lv-60-espeak-cv-ft`. Mapę
-   etykiet i przesunięcie początku głoski skalibrowano na polskich nagraniach
-   (`scripts/calibrate_aligner_labels.py`, `scripts/calibrate_aligner_timing.py`).
-5. **Trening** (`tiny_voca.train`): przepis tiny-voca, 104 tys. kroków,
-   na jednej karcie GPU, z termostatem GPU (`--max-temp`).
-
-Środowisko (Linux z GPU): `bash scripts/setup_env.sh`, a dla nauczyciela
-`bash scripts/bakeoff/setup.sh`.
-
-## Testy
-
-```bash
-PYTHONPATH=src:tests python -m unittest discover -s tests
-```
-
-## Ograniczenia
-
-- Tylko polski. Dwa stałe głosy, bez klonowania.
-- Liczba po przyimku jest odmieniana („z 5 osobami” → „z pięcioma osobami”), ale
-  bez samotnej jedynki („z 1 osobą”) i liczb od tysiąca w górę.
-- Obce nazwy i nietypowa pisownia bywają czytane źle; poprawki trafiają do
-  `src/wymowa/lexicon.py`.
-- Model nie jest lepszy od swojego nauczyciela: dziedziczy jego wymowę.
-
-## Inspiracja: tiny-voca
-
-Projekt powstał z inspiracji [tiny-voca](https://github.com/n4ze3m/tiny-voca)
-Muhammeda Nazeema: małym angielskim TTS-em, który pokazał, że 4,5 mln
-parametrów i syntetyczne dane od dużego nauczyciela wystarczą na czysty,
-zrozumiały głos działający w przeglądarce. Kod tiny-voca (Apache-2.0, commit w
-pliku [UPSTREAM](UPSTREAM)) jest bazą tego repozytorium.
-
-| Z tiny-voca, bez zmian | Nowe w słyszę głosy |
-|---|---|
-| Architektura modelu i generator fali źródło-filtr | Front-end `wymowa`: polskie reguły wymowy, akcent, normalizacja tekstu |
-| Przepis treningu (straty, GAN, harmonogram) | Słownik 39 polskich głosek |
-| Wymuszone dopasowanie wav2vec2 i kontrola jakości | Mapa etykiet alignera i progi jakości skalibrowane na polskim |
-| Eksport ONNX i szkielet demo w przeglądarce | Korpus, nauczyciel OmniVoice, dwa nowe głosy, polska ocena, termostat GPU |
-
-Oryginalna dokumentacja architektury: [docs/tiny-voca/](docs/tiny-voca/).
-Wykaz zmian: [NOTICE](NOTICE). Cytowanie: [CITATION.cff](CITATION.cff), które
-wskazuje też tiny-voca.
-
-## Licencja i podziękowania
-
-Kod: Apache-2.0 (na bazie tiny-voca, Muhammed Nazeem). Wagi, nagrania i głosy:
-CC-BY-NC 4.0, bo wygenerował je OmniVoice (k2-fsa), którego wagi są
-CC-BY-NC. Teksty: Mozilla Common Voice (CC0) i własne. Aligner:
-`facebook/wav2vec2-lv-60-espeak-cv-ft` (Apache-2.0, tylko do adnotacji). Ocena:
-Whisper (MIT).
+- Kod MikołAI Tyci Tyci jest dostępny na licencji [Apache 2.0](LICENSE).
+- Wagi głosu Poziomka w wersji 0.3 są dostępne na licencji [OpenMDW 1.1](https://huggingface.co/cpral/MikolAI-Tyci-Tyci-4.53M-0.3-Polish-PL-TTS/blob/main/LICENSE).
